@@ -1,0 +1,30 @@
+# Node dependencies
+**/node_modules/
+
+# Python virtual environments
+.venv/
+**/.venv/
+venv/
+**/venv/
+
+# Logs and temp
+*.log
+logs/
+**/logs/
+*.tmp
+*.temp
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+
+# Python cache
+__pycache__/
+**/__pycache__/
+*.pyc
+
+# Build artifacts
+dist/
+build/
+coverage/
