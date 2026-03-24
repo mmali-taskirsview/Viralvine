@@ -1,0 +1,470 @@
+---
+# PostgreSQL StatefulSet for persistent data
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-primary-pvc
+  namespace: viralvine
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 200Gi
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-replica-pvc
+  namespace: viralvine
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 200Gi
+
+---
+# PostgreSQL ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-config
+  namespace: viralvine
+data:
+  postgresql.conf: |
+    # Performance tuning
+    shared_buffers = 4GB
+    effective_cache_size = 12GB
+    maintenance_work_mem = 1GB
+    checkpoint_completion_target = 0.9
+    wal_buffers = 16MB
+    default_statistics_target = 100
+    random_page_cost = 1.1
+    effective_io_concurrency = 200
+    work_mem = 41943kB
+    min_wal_size = 2GB
+    max_wal_size = 8GB
+    
+    # Replication
+    max_wal_senders = 5
+    wal_keep_size = 1GB
+    hot_standby = on
+    
+    # Logging
+    log_statement = 'all'
+    log_min_error_statement = 'WARNING'
+    log_min_duration_statement = 1000
+    log_connections = on
+    log_disconnections = on
+    log_lock_waits = on
+
+  pg_hba.conf: |
+    local   all             all                                     trust
+    host    all             all             127.0.0.1/32            md5
+    host    all             all             ::1/128                 md5
+    host    all             viralvine       0.0.0.0/0               md5
+    host    replication     repuser         0.0.0.0/0               md5
+
+---
+# PostgreSQL Stateful Set (Primary)
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-primary
+  namespace: viralvine
+  labels:
+    app: postgres-primary
+    role: primary
+spec:
+  serviceName: postgres-primary
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-primary
+      role: primary
+  template:
+    metadata:
+      labels:
+        app: postgres-primary
+        role: primary
+    spec:
+      securityContext:
+        fsGroup: 999
+      
+      containers:
+      - name: postgres
+        image: postgres:16-alpine
+        
+        ports:
+        - name: postgres
+          containerPort: 5432
+          protocol: TCP
+        
+        env:
+        - name: POSTGRES_DB
+          value: "viralvine"
+        - name: POSTGRES_USER
+          value: "viralvine"
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_PASSWORD
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        - name: POSTGRES_REPLICATION_MODE
+          value: "master"
+        - name: POSTGRES_REPLICATION_USER
+          value: "repuser"
+        - name: POSTGRES_REPLICATION_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_PASSWORD
+        
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - pg_isready -U viralvine
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        readinessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - pg_isready -U viralvine
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 2
+        
+        resources:
+          requests:
+            cpu: 1000m
+            memory: 2Gi
+          limits:
+            cpu: 2000m
+            memory: 4Gi
+        
+        volumeMounts:
+        - name: postgres-data
+          mountPath: /var/lib/postgresql/data
+        - name: postgres-config
+          mountPath: /etc/postgresql
+        - name: tmp
+          mountPath: /tmp
+      
+      volumes:
+      - name: postgres-config
+        configMap:
+          name: postgres-config
+      - name: tmp
+        emptyDir: {}
+      
+      volumeClaimTemplates:
+      - metadata:
+          name: postgres-data
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          storageClassName: standard
+          resources:
+            requests:
+              storage: 200Gi
+
+---
+# PostgreSQL Service (Primary)
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-primary
+  namespace: viralvine
+  labels:
+    app: postgres-primary
+spec:
+  type: ClusterIP
+  clusterIP: None  # Headless service
+  selector:
+    app: postgres-primary
+  ports:
+  - name: postgres
+    port: 5432
+    targetPort: postgres
+    protocol: TCP
+
+---
+# Redis StatefulSet
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-pvc
+  namespace: viralvine
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 50Gi
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: viralvine
+  labels:
+    app: redis
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      securityContext:
+        fsGroup: 999
+      
+      containers:
+      - name: redis
+        image: redis:7-alpine
+        
+        command:
+        - redis-server
+        - /usr/local/etc/redis/redis.conf
+        - --requirepass
+        - $(REDIS_PASSWORD)
+        
+        ports:
+        - name: redis
+          containerPort: 6379
+          protocol: TCP
+        
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_PASSWORD
+        
+        livenessProbe:
+          exec:
+            command:
+            - redis-cli
+            - -a
+            - $(REDIS_PASSWORD)
+            - ping
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        readinessProbe:
+          exec:
+            command:
+            - redis-cli
+            - -a
+            - $(REDIS_PASSWORD)
+            - ping
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 2
+        
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            cpu: 500m
+            memory: 1Gi
+        
+        volumeMounts:
+        - name: redis-data
+          mountPath: /data
+        - name: redis-config
+          mountPath: /usr/local/etc/redis
+        - name: tmp
+          mountPath: /tmp
+      
+      volumes:
+      - name: redis-config
+        configMap:
+          name: redis-config
+      - name: tmp
+        emptyDir: {}
+      
+      volumeClaimTemplates:
+      - metadata:
+          name: redis-data
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          storageClassName: standard
+          resources:
+            requests:
+              storage: 50Gi
+
+---
+# Redis ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-config
+  namespace: viralvine
+data:
+  redis.conf: |
+    # Memory management
+    maxmemory 1gb
+    maxmemory-policy allkeys-lru
+    
+    # Persistence
+    save 900 1
+    save 300 10
+    save 60 10000
+    
+    # Replication
+    replica-serve-stale-data yes
+    replica-read-only yes
+    repl-diskless-sync no
+    repl-diskless-sync-delay 5
+    
+    # Security
+    timeout 0
+    tcp-keepalive 300
+    
+    # Logging
+    loglevel notice
+    
+    # Append-only file
+    appendonly yes
+    appendfilename "appendonly.aof"
+    appendfsync everysec
+
+---
+# Redis Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-primary
+  namespace: viralvine
+  labels:
+    app: redis
+spec:
+  type: ClusterIP
+  clusterIP: None  # Headless service
+  selector:
+    app: redis
+  ports:
+  - name: redis
+    port: 6379
+    targetPort: redis
+    protocol: TCP
+
+---
+# Job for database initialization
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-init
+  namespace: viralvine
+spec:
+  template:
+    spec:
+      serviceAccountName: viralvine-api
+      restartPolicy: Never
+      containers:
+      - name: db-init
+        image: postgres:16-alpine
+        env:
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_PASSWORD
+        command:
+        - /bin/sh
+        - -c
+        - |
+          echo "Waiting for database..."
+          until pg_isready -h postgres-primary -U viralvine; do
+            sleep 2
+          done
+          
+          echo "Running migrations..."
+          psql -h postgres-primary -U viralvine -d viralvine -f /migrations/001_init.sql
+          psql -h postgres-primary -U viralvine -d viralvine -f /migrations/002_facebook_ingestion.sql
+          
+          echo "Database initialization complete"
+        volumeMounts:
+        - name: migrations
+          mountPath: /migrations
+      volumes:
+      - name: migrations
+        configMap:
+          name: db-migrations
+
+---
+# ConfigMap for database migrations
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: db-migrations
+  namespace: viralvine
+data:
+  001_init.sql: |
+    -- Core schema initialization
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      email VARCHAR(255) UNIQUE NOT NULL,
+      username VARCHAR(100) UNIQUE NOT NULL,
+      password_hash VARCHAR(255) NOT NULL,
+      role VARCHAR(50) DEFAULT 'user',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    
+    CREATE TABLE IF NOT EXISTS reports (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id),
+      title VARCHAR(255) NOT NULL,
+      description TEXT,
+      division VARCHAR(100),
+      district VARCHAR(100),
+      category VARCHAR(100),
+      risk_score DECIMAL(5,2),
+      status VARCHAR(50) DEFAULT 'pending',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    
+    CREATE INDEX idx_reports_status ON reports(status);
+    CREATE INDEX idx_reports_division ON reports(division);
+    CREATE INDEX idx_reports_created_at ON reports(created_at DESC);
+  
+  002_facebook_ingestion.sql: |
+    -- Facebook ingestion schema
+    CREATE TABLE IF NOT EXISTS facebook_posts (
+      id BIGSERIAL PRIMARY KEY,
+      post_id VARCHAR(255) UNIQUE,
+      page_id VARCHAR(255),
+      content TEXT,
+      created_time TIMESTAMP,
+      engagement_count INTEGER DEFAULT 0,
+      ingested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    
+    CREATE INDEX idx_facebook_posts_page_id ON facebook_posts(page_id);
+    CREATE INDEX idx_facebook_posts_created_time ON facebook_posts(created_time DESC);

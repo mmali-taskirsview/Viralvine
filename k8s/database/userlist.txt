@@ -1,0 +1,4 @@
+"viralvine" "viralvine_pool_password"
+"pgbouncer_admin" "admin_password_change_me"
+"pgbouncer_stats" "stats_password_change_me"
+"viralvine_admin" "admin_password_change_me"

@@ -1,0 +1,510 @@
+# ViralVine Helm Chart - Values
+# Default values for viralvine deployment
+
+# Global configuration
+global:
+  namespace: viralvine
+  domain: viralvine.app
+  environment: production
+  imageRegistry: docker.io
+  imagePullSecrets: []
+
+# API Service (Rust)
+api:
+  enabled: true
+  replicaCount: 3
+  image:
+    repository: viralvine/api
+    tag: latest
+    pullPolicy: IfNotPresent
+
+  # Service configuration
+  service:
+    type: ClusterIP
+    port: 3002
+    metricsPort: 9090
+    annotations: {}
+
+  # Ingress configuration
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
+      nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+      nginx.ingress.kubernetes.io/rate-limit: "1000"
+      nginx.ingress.kubernetes.io/limit-rps: "1000"
+      nginx.ingress.kubernetes.io/cors-allow-origin: "https://viralvine.app"
+    hosts:
+      - host: api.viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: viralvine-api-tls
+        hosts:
+          - api.viralvine.app
+
+  # Resources
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+  # Autoscaling
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+    scaleUpPercent: 100
+    scaleUpPeriodSeconds: 15
+    scaleDownPercent: 50
+    scaleDownPeriodSeconds: 60
+    scaleDownStabilizationWindowSeconds: 300
+
+  # Pod configuration
+  podAnnotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9090"
+    prometheus.io/path: "/metrics"
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    capabilities:
+      drop:
+        - ALL
+
+  # Health checks
+  livenessProbe:
+    enabled: true
+    httpGet:
+      path: /health/live
+      port: 3002
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+  readinessProbe:
+    enabled: true
+    httpGet:
+      path: /health/ready
+      port: 3002
+    initialDelaySeconds: 10
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 2
+
+  startupProbe:
+    enabled: true
+    httpGet:
+      path: /health/startup
+      port: 3002
+    initialDelaySeconds: 0
+    periodSeconds: 2
+    timeoutSeconds: 3
+    failureThreshold: 30
+
+  # Lifecycle hooks
+  lifecycle:
+    preStop:
+      exec:
+        command:
+          - /bin/sh
+          - -c
+          - sleep 15
+
+  # Pod disruption budget
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+
+  # Affinity and topology
+  affinity:
+    podAntiAffinity:
+      preferred:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                    - viralvine-api
+            topologyKey: kubernetes.io/hostname
+
+  # Environment variables
+  env:
+    RUST_LOG: "info,actix_web=warn,sqlx=warn,viralvine=info"
+    DATABASE_POOL_SIZE: "15"
+    JWT_EXPIRY_HOURS: "24"
+    JWT_REFRESH_EXPIRY_HOURS: "720"
+    MODERATION_AUTO_APPROVE_THRESHOLD: "20"
+    ANALYTICS_REFRESH_INTERVAL_SECONDS: "600"
+    REPORT_TIMEZONE: "Asia/Dhaka"
+    ENABLE_ADMIN_FEATURES: "false"
+    CORS_ORIGINS: "https://viralvine.app,https://www.viralvine.app,https://admin.viralvine.app"
+    REQUEST_TIMEOUT_SECONDS: "20"
+    MAX_REQUEST_BODY_SIZE_MB: "10"
+    QUERY_CACHE_TTL_SECONDS: "600"
+    AWS_REGION: "ap-southeast-1"
+    LOG_FORMAT: "json"
+    FACEBOOK_INGESTION_ENABLED: "true"
+
+  # Secrets (reference existing secrets)
+  secrets:
+    databaseUrl: viralvine-secrets:DATABASE_URL
+    jwtSecretKey: viralvine-secrets:JWT_SECRET_KEY
+    awsAccessKeyId: viralvine-secrets:AWS_ACCESS_KEY_ID
+    awsSecretAccessKey: viralvine-secrets:AWS_SECRET_ACCESS_KEY
+    adminEmail: viralvine-secrets:ADMIN_EMAIL
+    adminPassword: viralvine-secrets:ADMIN_PASSWORD
+
+# Frontend Service (Next.js)
+frontend:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: viralvine/web
+    tag: latest
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 3000
+    annotations: {}
+
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    hosts:
+      - host: viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+      - host: www.viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+      - host: admin.viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: viralvine-web-tls
+        hosts:
+          - viralvine.app
+          - www.viralvine.app
+          - admin.viralvine.app
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 5
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: 85
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+  env:
+    NEXT_PUBLIC_API_URL: "https://api.viralvine.app"
+    NEXT_PUBLIC_APP_NAME: "ViralVine"
+    NEXT_PUBLIC_SENTRY_ENV: "production"
+
+# Database (PostgreSQL)
+database:
+  enabled: true
+  image:
+    repository: postgres
+    tag: "16-alpine"
+    pullPolicy: IfNotPresent
+
+  replicaCount: 1  # Stateful set
+  
+  service:
+    type: ClusterIP
+    port: 5432
+    headless: true
+
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 2Gi
+    limits:
+      cpu: 2000m
+      memory: 4Gi
+
+  persistence:
+    enabled: true
+    storageClass: "standard"
+    size: 200Gi
+    accessMode: ReadWriteOnce
+
+  # PostgreSQL configuration
+  postgresqlDatabase: viralvine_db
+  postgresqlUsername: postgres  # Should be overridden per environment
+  
+  # Configuration parameters
+  config:
+    sharedBuffers: "4GB"
+    effectiveCacheSize: "12GB"
+    maxConnections: "100"
+    walKeepSize: "1GB"
+    maxWalSenders: "5"
+    hotStandby: "on"
+    loggingCollector: "on"
+    logStatement: "all"
+    logMinDurationStatement: "100"
+    logLockWaits: "on"
+    logConnections: "on"
+    logDisconnections: "on"
+
+  # Backup configuration
+  backup:
+    enabled: true
+    schedule: "0 2 * * *"  # 2 AM UTC daily
+    retention: 30
+    compressionLevel: 9
+    s3Enabled: false
+    s3Bucket: "viralvine-backups-prod"
+
+  # Maintenance configuration
+  maintenance:
+    enabled: true
+    schedule: "0 3 * * 0"  # 3 AM UTC on Sundays
+    analyzeEnabled: true
+    reindexEnabled: true
+    vacuumEnabled: true
+
+# Cache (Redis)
+redis:
+  enabled: true
+  image:
+    repository: redis
+    tag: "7-alpine"
+    pullPolicy: IfNotPresent
+
+  replicaCount: 1
+  
+  service:
+    type: ClusterIP
+    port: 6379
+    headless: true
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+  persistence:
+    enabled: true
+    storageClass: "fast-ssd"
+    size: 50Gi
+    accessMode: ReadWriteOnce
+
+  # Redis configuration
+  config:
+    maxmemory: "1gb"
+    maxmemoryPolicy: "allkeys-lru"
+    aof: "yes"
+    aofFsync: "everysec"
+
+# Monitoring (Prometheus)
+prometheus:
+  enabled: true
+  image:
+    repository: prom/prometheus
+    tag: latest
+    pullPolicy: IfNotPresent
+
+  replicaCount: 1
+  
+  service:
+    type: ClusterIP
+    port: 9090
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: 1000m
+      memory: 4Gi
+
+  persistence:
+    enabled: true
+    storageClass: "standard"
+    size: 100Gi
+    accessMode: ReadWriteOnce
+
+  config:
+    scrapeInterval: "15s"
+    evaluationInterval: "15s"
+    retentionTime: "30d"
+
+# Alertmanager
+alertmanager:
+  enabled: true
+  image:
+    repository: prom/alertmanager
+    tag: latest
+    pullPolicy: IfNotPresent
+
+  replicaCount: 2
+
+  service:
+    type: ClusterIP
+    port: 9093
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+  config:
+    slackEnabled: false
+    slackChannel: "#alerts"
+    pagerdutyEnabled: false
+
+# Security Configuration
+security:
+  # Network policies
+  networkPolicies:
+    enabled: true
+    defaultDeny: true
+
+  # RBAC
+  rbac:
+    create: true
+    serviceAccountName: viralvine-api
+
+  # Pod Security Policy
+  podSecurityPolicy:
+    enabled: true
+    name: viralvine-restricted
+
+  # Resource quotas
+  resourceQuota:
+    enabled: true
+    cpu: "20"
+    memory: "40Gi"
+    pods: "50"
+
+  # Limit ranges
+  limitRange:
+    enabled: true
+
+  # Certificate management
+  certManager:
+    enabled: true
+    issuer: letsencrypt-prod
+
+# Ingress configuration
+ingress:
+  className: nginx
+  enabled: true
+  
+  # Annotations for all ingress resources
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+
+  # Compression settings
+  compression:
+    enabled: true
+    types: "gzip deflate brotli"
+    level: "6"
+
+  # Rate limiting
+  rateLimit:
+    enabled: true
+    requestsPerSecond: "1000"
+    connectionsPerSecond: "100"
+
+  # Timeout settings
+  timeout:
+    connect: "5s"
+    send: "60s"
+    read: "60s"
+
+# Certificate Issuer (Let's Encrypt)
+certIssuer:
+  enabled: true
+  name: letsencrypt-prod
+  email: admin@viralvine.app
+  server: https://acme-v02.api.letsencrypt.org/directory
+
+# Backup and recovery
+backup:
+  enabled: true
+  schedule: "0 2 * * *"  # Daily at 2 AM UTC
+  retention: 30  # Days
+  compressionLevel: 9
+  location: /backups
+
+# Observability
+observability:
+  metrics:
+    enabled: true
+    interval: 30s
+  logging:
+    level: info
+    format: json
+  tracing:
+    enabled: false
+
+# Feature flags
+features:
+  adminEndpoints: false
+  facebookIngestion: true
+  analyticsRefresh: true
+  autoModeration: true
+
+# Storage classes
+storageClasses:
+  standard: "standard"
+  fastSsd: "fast-ssd"
+
+# Node selector and tolerations
+nodeSelector: {}
+
+tolerations: []
+
+# Service monitoring
+serviceMonitor:
+  enabled: true
+  interval: 30s
+  scrapeTimeout: 10s

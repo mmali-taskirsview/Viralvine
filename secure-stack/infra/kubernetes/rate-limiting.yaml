@@ -1,0 +1,417 @@
+---
+# Rate Limiting and Traffic Management Configuration for ViralVine Phase 15
+# Prevents abuse while ensuring fair resource allocation
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ratelimit-config
+  namespace: viralvine
+data:
+  config.yaml: |
+    domain: viralvine-ratelimit
+    descriptors:
+      # Global rate limits
+      - key: header_match
+        value: "global"
+        rate_limit:
+          unit: minute
+          requests_per_unit: 1000
+      
+      # API endpoint rate limits
+      - key: path
+        value: "/api/v1/analytics"
+        descriptors:
+          - key: header_match
+            value: "user"
+            rate_limit:
+              unit: minute
+              requests_per_unit: 100
+          - key: header_match
+            value: "premium"
+            rate_limit:
+              unit: minute
+              requests_per_unit: 500
+          - key: header_match
+            value: "unlimited"
+            rate_limit:
+              unit: minute
+              requests_per_unit: 5000
+      
+      - key: path
+        value: "/api/v1/recommendations"
+        descriptors:
+          - key: header_match
+            value: "user"
+            rate_limit:
+              unit: minute
+              requests_per_unit: 60
+          - key: header_match
+            value: "premium"
+            rate_limit:
+              unit: minute
+              requests_per_unit: 300
+      
+      - key: path
+        value: "/api/v1/content"
+        descriptors:
+          - key: remote_address
+            rate_limit:
+              unit: second
+              requests_per_unit: 10
+      
+      # Authentication endpoints (strict limits)
+      - key: path
+        value: "/auth/login"
+        descriptors:
+          - key: remote_address
+            rate_limit:
+              unit: minute
+              requests_per_unit: 5
+      
+      - key: path
+        value: "/auth/register"
+        descriptors:
+          - key: remote_address
+            rate_limit:
+              unit: hour
+              requests_per_unit: 3
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ratelimit-service
+  namespace: viralvine
+  labels:
+    app: ratelimit
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ratelimit
+  template:
+    metadata:
+      labels:
+        app: ratelimit
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8081"
+    spec:
+      containers:
+      - name: ratelimit
+        image: envoyproxy/ratelimit:master
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: grpc
+          containerPort: 8081
+        - name: metrics
+          containerPort: 8082
+        
+        env:
+        - name: LOG_LEVEL
+          value: info
+        - name: USE_STATSD
+          value: "true"
+        - name: STATSD_HOST
+          value: prometheus-statsd-exporter
+        - name: STATSD_PORT
+          value: "8125"
+        - name: REDIS_SOCKET_TYPE
+          value: tcp
+        - name: REDIS_URL
+          value: "redis://redis-ratelimit:6379"
+        
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        
+        resources:
+          requests:
+            cpu: 200m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        
+        volumeMounts:
+        - name: config
+          mountPath: /etc/ratelimit
+      
+      volumes:
+      - name: config
+        configMap:
+          name: ratelimit-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ratelimit-service
+  namespace: viralvine
+spec:
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+  - name: grpc
+    port: 8081
+    targetPort: 8081
+  selector:
+    app: ratelimit
+
+---
+# Redis backend for distributed rate limit state
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-ratelimit
+  namespace: viralvine
+spec:
+  ports:
+  - port: 6379
+    targetPort: 6379
+  selector:
+    app: redis-ratelimit
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-ratelimit
+  namespace: viralvine
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis-ratelimit
+  template:
+    metadata:
+      labels:
+        app: redis-ratelimit
+    spec:
+      containers:
+      - name: redis
+        image: redis:7-alpine
+        ports:
+        - containerPort: 6379
+        
+        command:
+        - redis-server
+        - "--maxmemory"
+        - "512mb"
+        - "--maxmemory-policy"
+        - "allkeys-lru"
+        - "--appendonly"
+        - "yes"
+        
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            cpu: 250m
+            memory: 512Mi
+        
+        livenessProbe:
+          exec:
+            command:
+            - redis-cli
+            - ping
+          initialDelaySeconds: 10
+          periodSeconds: 10
+
+---
+# EnvoyFilter to apply rate limiting
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: ratelimit-filter
+  namespace: viralvine
+spec:
+  workloadSelector:
+    labels:
+      app: api
+  filters:
+  - listenerMatch:
+      listenerType: GATEWAY
+      listenerProtocol: HTTP
+    filterName: envoy.filters.network.http_connection_manager
+    patch:
+      operation: MERGE
+      value:
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          http_filters:
+          - name: envoy.filters.http.local_ratelimit
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+              stat_prefix: http_local_rate_limiter
+              token_bucket:
+                max_tokens: 100
+                tokens_per_fill: 100
+                fill_interval: 1s
+              filter_enabled:
+                runtime_key: local_rate_limit_enabled
+                default_value:
+                  numerator: 100
+                  denominator: HUNDRED
+              filter_enforced:
+                runtime_key: local_rate_limit_enforced
+                default_value:
+                  numerator: 100
+                  denominator: HUNDRED
+              response_headers_to_add:
+              - append: false
+                header:
+                  key: x-local-rate-limit
+                  value: "true"
+          - name: envoy.filters.http.ext_authz
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+              transport_api_version: V3
+              grpc_service:
+                envoy_grpc:
+                  cluster_name: outbound|8081||ratelimit-service.viralvine.svc.cluster.local
+                timeout: 2s
+              failure_mode_allow: false
+              with_request_body:
+                max_request_bytes: 8192
+
+---
+# Circuit Breaker Configuration
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: circuit-breaker
+  namespace: viralvine
+spec:
+  host: "*.viralvine.svc.cluster.local"
+  trafficPolicy:
+    connectionPool:
+      http:
+        http1MaxPendingRequests: 50
+        http2MaxRequests: 100
+        idleTimeout: 60s
+        h2UpgradePolicy: UPGRADE
+      tcp:
+        maxConnections: 100
+        connectTimeout: 5s
+    
+    outlierDetection:
+      consecutive5xxErrors: 5
+      consequiveGatewayErrors: 3
+      interval: 30s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50
+      minRequestVolume: 10
+      splitExternalLocalOriginErrors: true
+      failurePercentageThreshold: 50
+      failurePercentageRequiredVolumeThreshold: 10
+    
+    tls:
+      mode: MUTUAL
+
+---
+# Request/Response timeout policies
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: timeout-policies
+  namespace: viralvine
+spec:
+  hosts:
+  - "*.viralvine.svc.cluster.local"
+  http:
+  # Analytics - short timeout
+  - match:
+    - uri:
+        prefix: "/api/v1/analytics"
+    route:
+    - destination:
+        host: analytics-service
+    timeout: 30s
+    retries:
+      attempts: 3
+      perTryTimeout: 10s
+      retryOn: "5xx,reset,connect-failure,retriable-4xx"
+  
+  # Recommendations - medium timeout
+  - match:
+    - uri:
+        prefix: "/api/v1/recommendations"
+    route:
+    - destination:
+        host: recommendations-service
+    timeout: 25s
+    retries:
+      attempts: 2
+      perTryTimeout: 10s
+  
+  # Moderation (heavy lifting) - long timeout
+  - match:
+    - uri:
+        prefix: "/api/v1/moderation"
+    route:
+    - destination:
+        host: moderation-service
+    timeout: 60s
+    retries:
+      attempts: 1
+  
+  # Default - short timeout
+  - route:
+    - destination:
+        host: api-default
+    timeout: 15s
+    retries:
+      attempts: 1
+
+---
+# Adaptive concurrency limits
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: adaptive-concurrency
+  namespace: viralvine
+data:
+  config.yaml: |
+    global:
+      default_concurrency_limit: 100
+      lower_bound: 50
+      upper_bound: 1000
+    
+    services:
+      analytics:
+        initial_limit: 100
+        min_concurrency: 50
+        max_concurrency: 500
+        rtt_tolerance: 1.5x
+      
+      recommendations:
+        initial_limit: 80
+        min_concurrency: 40
+        max_concurrency: 300
+        rtt_tolerance: 1.5x
+      
+      moderation:
+        initial_limit: 50
+        min_concurrency: 25
+        max_concurrency: 200
+        rtt_tolerance: 2.0x
+    
+    adjustment:
+      sample_period: 10s
+      min_rtt_window: 2m
+      headroom_percentage: 25

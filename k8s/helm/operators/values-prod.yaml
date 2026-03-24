@@ -1,0 +1,132 @@
+# Production environment overrides  
+# $ helm install -f values.yaml -f values-prod.yaml
+
+global:
+  environment: prod
+
+operator:
+  replicas: 3
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 1024Mi
+    limits:
+      cpu: 2000m
+      memory: 2048Mi
+
+federation:
+  enabled: true
+  mode: active-active
+  controller:
+    replicas: 3
+    resources:
+      requests:
+        cpu: 1000m
+        memory: 1024Mi
+      limits:
+        cpu: 2000m
+        memory: 2048Mi
+
+webhooks:
+  validatingWebhook:
+    failurePolicy: Fail
+    timeoutSeconds: 10
+  mutatingWebhook:
+    failurePolicy: Fail
+    timeoutSeconds: 10
+
+kyverno:
+  policies:
+    - name: scan-images-with-trivy
+      mode: enforce  # Enforce mode in production
+    - name: verify-image-signatures
+      mode: enforce
+    - name: require-image-attestation
+      mode: enforce
+    - name: enforce-image-pull-always
+      mode: enforce
+    - name: require-approved-registries
+      mode: enforce
+  
+  scanning:
+    thresholds:
+      prod:
+        critical: 0      # Zero tolerance for critical
+        high: 3
+        medium: 10
+
+monitoring:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    interval: 15s       # More frequent in prod
+    scrapeTimeout: 10s
+  prometheusRule:
+    enabled: true
+    namespace: monitoring
+
+logging:
+  level: info
+  format: json
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+cert-manager:
+  replicas: 3
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+kyverno:
+  replicaCount: 3
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1024Mi
+
+# High availability settings
+priorityClassName: system-cluster-critical
+
+# Requires pod disruption budgets for member managers
+rbac:
+  create: true
+  
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:  # Hard requirement in prod
+      - labelSelector:
+          matchExpressions:
+            - key: app
+              operator: In
+              values:
+                - viralvine-operator
+        topologyKey: kubernetes.io/hostname
+
+# Network policies stricter in production
+networkPolicy:
+  enabled: true
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-system
+      ports:
+        - protocol: TCP
+          port: 9443
+    # Allow monitoring scrape
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080

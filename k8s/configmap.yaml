@@ -1,0 +1,207 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: viralvine-config
+  namespace: viralvine
+  labels:
+    app: viralvine
+    component: config
+data:
+  # Database Configuration
+  DB_HOST: "postgres-service.viralvine.svc.cluster.local"
+  DB_PORT: "5432"
+  DB_NAME: "viralvine"
+  
+  # Node Environment
+  NODE_ENV: "production"
+  
+  # API Configuration
+  API_HOST: "0.0.0.0"
+  API_PORT: "3001"
+  RUST_API_URL: "http://api-service.viralvine.svc.cluster.local:8000"
+  RUST_LOG: "info"
+  
+  # Frontend Configuration
+  NEXT_PUBLIC_API_URL: "https://api.viralvine.com"
+  NEXT_PUBLIC_ENVIRONMENT: "production"
+  
+  # Redis Configuration
+  REDIS_URL: "redis://redis-service.viralvine.svc.cluster.local:6379"
+  REDIS_HOST: "redis-service.viralvine.svc.cluster.local"
+  REDIS_PORT: "6379"
+  
+  # JWT Configuration
+  JWT_EXPIRY: "24h"
+  REFRESH_TOKEN_EXPIRY: "7d"
+  
+  # Logging
+  LOG_LEVEL: "info"
+  
+  # Rate Limiting
+  RATE_LIMIT_WINDOW_MS: "900000"     # 15 minutes
+  RATE_LIMIT_MAX_REQUESTS: "100"
+  
+  # CORS Configuration
+  CORS_ALLOWED_ORIGINS: "https://admin.viralvine.com,https://app.viralvine.com,https://www.viralvine.com"
+  
+  # Feature Flags
+  ENABLE_ANALYTICS_EXPORT: "true"
+  ENABLE_AUDIT_LOGGING: "true"
+  ENABLE_RATE_LIMITING: "true"
+  ENABLE_WEBHOOKS: "true"
+  
+  # Nginx Configuration
+  NGINX_WORKER_PROCESSES: "auto"
+  NGINX_WORKER_CONNECTIONS: "4096"
+  
+  # Monitoring
+  PROMETHEUS_ENABLED: "true"
+  METRICS_PORT: "9090"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-config
+  namespace: viralvine
+data:
+  nginx.conf: |
+    user nginx;
+    worker_processes auto;
+    error_log /var/log/nginx/error.log warn;
+    pid /var/run/nginx.pid;
+
+    events {
+      worker_connections 4096;
+      use epoll;
+    }
+
+    http {
+      include /etc/nginx/mime.types;
+      default_type application/octet-stream;
+
+      log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                      '$status $body_bytes_sent "$http_referer" '
+                      '"$http_user_agent" "$http_x_forwarded_for"';
+
+      access_log /var/log/nginx/access.log main;
+
+      sendfile on;
+      tcp_nopush on;
+      tcp_nodelay on;
+      keepalive_timeout 65;
+      types_hash_max_size 2048;
+      client_max_body_size 20M;
+
+      # Gzip compression
+      gzip on;
+      gzip_vary on;
+      gzip_proxied any;
+      gzip_comp_level 6;
+      gzip_types text/plain text/css text/xml text/javascript 
+                 application/json application/javascript application/xml+rss;
+
+      # Rate limiting
+      limit_req_zone $binary_remote_addr zone=api_limit:10m rate=10r/s;
+      limit_req_zone $binary_remote_addr zone=login_limit:10m rate=1r/s;
+
+      # Security headers
+      add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header X-Frame-Options "DENY" always;
+      add_header X-XSS-Protection "1; mode=block" always;
+      add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+      # Upstream backends
+      upstream backend {
+        least_conn;
+        server backend-service.viralvine.svc.cluster.local:3001 max_fails=3 fail_timeout=30s;
+        keepalive 32;
+      }
+
+      upstream api {
+        least_conn;
+        server api-service.viralvine.svc.cluster.local:8000 max_fails=3 fail_timeout=30s;
+        keepalive 32;
+      }
+
+      upstream frontend {
+        least_conn;
+        server frontend-service.viralvine.svc.cluster.local:3000 max_fails=3 fail_timeout=30s;
+        keepalive 32;
+      }
+
+      # HTTPS redirect
+      server {
+        listen 80;
+        server_name _;
+        return 301 https://$host$request_uri;
+      }
+
+      # Main server block
+      server {
+        listen 443 ssl http2;
+        server_name api.viralvine.com admin.viralvine.com app.viralvine.com www.viralvine.com;
+
+        ssl_certificate /etc/nginx/ssl/tls.crt;
+        ssl_certificate_key /etc/nginx/ssl/tls.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ciphers HIGH:!aNULL:!MD5;
+        ssl_prefer_server_ciphers on;
+
+        # API endpoints
+        location /api/ {
+          limit_req zone=api_limit burst=20 nodelay;
+          proxy_pass http://backend;
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_buffering off;
+        }
+
+        # Auth endpoints (stricter rate limit)
+        location /api/auth/login {
+          limit_req zone=login_limit burst=5 nodelay;
+          proxy_pass http://backend;
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        # Rust analytics API
+        location /ads/ {
+          proxy_pass http://api;
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        # Frontend
+        location / {
+          proxy_pass http://frontend;
+          proxy_http_version 1.1;
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection "upgrade";
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_cache_bypass $http_upgrade;
+        }
+
+        # Health check
+        location /health {
+          access_log off;
+          return 200 "healthy\n";
+          add_header Content-Type text/plain;
+        }
+      }
+    }

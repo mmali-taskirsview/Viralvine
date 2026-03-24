@@ -1,0 +1,376 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault
+  labels:
+    app: vault
+    version: 1.15.0
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vault-config
+  namespace: vault
+data:
+  vault-config.hcl: |
+    pid_file = "/tmp/pidfile"
+
+    listener "tcp" {
+      address       = "0.0.0.0:8200"
+      tls_cert_file = "/vault/tls/tls.crt"
+      tls_key_file  = "/vault/tls/tls.key"
+    }
+
+    storage "raft" {
+      path = "/vault/data"
+    }
+
+    seal "pkcs11" {
+      lib            = "/usr/lib/softhsm/libsofthsm2.so"
+      slot           = "0"
+      pin            = "0000"
+      key_label      = "vault-key"
+      hmac_key_label = "vault-hmac"
+      generate_key   = "true"
+    }
+
+    ui = true
+
+    log_level = "info"
+
+    telemetry {
+      prometheus_retention_time = "30s"
+      disable_hostname = false
+    }
+
+  vault-policies.hcl: |
+    # Policy for ViralVine Admin
+    path "secret/viralvine/*" {
+      capabilities = ["create", "read", "update", "delete", "list"]
+    }
+
+    path "transit/encrypt/viralvine" {
+      capabilities = ["create", "read", "update"]
+    }
+
+    path "transit/decrypt/viralvine" {
+      capabilities = ["create", "read", "update"]
+    }
+
+    path "database/config/*" {
+      capabilities = ["read"]
+    }
+
+    # Policy for ViralVine App
+    path "secret/data/viralvine/app" {
+      capabilities = ["read"]
+    }
+
+    path "secret/data/viralvine/database/*" {
+      capabilities = ["read"]
+    }
+
+    path "secret/data/viralvine/oauth/*" {
+      capabilities = ["read"]
+    }
+
+    path "transit/encrypt/viralvine" {
+      capabilities = ["create", "read", "update"]
+    }
+
+    path "transit/decrypt/viralvine" {
+      capabilities = ["create", "read", "update"]
+    }
+
+    path "auth/token/lookup-self" {
+      capabilities = ["read", "list"]
+    }
+
+    # Policy for Database Admin
+    path "database/config/viralvine" {
+      capabilities = ["create", "read", "update", "delete"]
+    }
+
+    path "database/roles/viralvine-app" {
+      capabilities = ["create", "read", "update", "delete"]
+    }
+
+    path "database/static-roles/*" {
+      capabilities = ["create", "read", "update", "delete"]
+    }
+
+    # Policy for API Key Management
+    path "approle/role/viralvine-api" {
+      capabilities = ["read"]
+    }
+
+    path "approle/role/viralvine-api/secret-id" {
+      capabilities = ["update"]
+    }
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vault-tls
+  namespace: vault
+type: kubernetes.io/tls
+data:
+  tls.crt: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUNZRENDQXRDZ0F3SUJBZ0lCQVRBTkJna3Foa2lHOXcwQkFRc0ZBREJkTVFzd0NRWURWUVFHREFKR1NERVkKQkRSRU1ST3dFZ1lEVlFRQ0RBdFRabTl2WkcxbGJHaGxjbU11WlhWdkE0SEJnTlZIUkVGQXdFRUNnQ0JMakFZQmdOVgpIUjBFRUFvR0FRUVZCeUJHUkRKaUF3KEVnQ0JJZ0JHUkRKaUE1RUpSRjBMQVFFeEJ6RUhNQVVHQzNOdmNqQlZCZ05WCkhrRXhGREVTQmdOVkJBSVRDMFZ1WVcVbllXNWtZWEp2TVJRd0VnWURWUVFERXRsZUdGdGNHeGxMbU52YlRBZkkkd3UFokRBeEJpOVBZVzFsUW5SbGNuWmxjaTE2SWc...
+  tls.key: LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JR0hBZ0VBTUJ4RyQ3TVRBdFdUMENURUExTURVd01EQXhNMEUxTVRBeE5WckFURl...
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vault
+  namespace: vault
+  labels:
+    app: vault
+spec:
+  serviceName: vault
+  replicas: 3
+  selector:
+    matchLabels:
+      app: vault
+  template:
+    metadata:
+      labels:
+        app: vault
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8200"
+        prometheus.io/path: "/v1/sys/metrics"
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - vault
+              topologyKey: kubernetes.io/hostname
+      
+      serviceAccountName: vault
+      
+      initContainers:
+      - name: wait-for-config
+        image: busybox:1.28
+        command: ['sh', '-c', 'until test -f /vault/config/vault-config.hcl; do echo waiting for config; sleep 2; done;']
+        volumeMounts:
+        - name: config
+          mountPath: /vault/config
+      
+      containers:
+      - name: vault
+        image: hashicorp/vault:1.15.0
+        imagePullPolicy: IfNotPresent
+        
+        command:
+        - vault
+        - server
+        - -config=/vault/config/vault-config.hcl
+        
+        ports:
+        - containerPort: 8200
+          name: http
+          protocol: TCP
+        - containerPort: 8201
+          name: internal
+          protocol: TCP
+        
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        
+        env:
+        - name: VAULT_SKIP_VERIFY
+          value: "false"
+        - name: VAULT_ADDR
+          value: "https://vault.vault.svc.cluster.local:8200"
+        - name: VAULT_LOG_LEVEL
+          value: "info"
+        - name: VAULT_STORAGE_RAFT_NODE_ID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        
+        livenessProbe:
+          httpGet:
+            path: /v1/sys/health
+            port: 8200
+            scheme: HTTPS
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        readinessProbe:
+          httpGet:
+            path: /v1/sys/health
+            port: 8200
+            scheme: HTTPS
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 2
+        
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 100
+          fsReadOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+            add:
+            - IPC_LOCK
+        
+        volumeMounts:
+        - name: config
+          mountPath: /vault/config
+          readOnly: true
+        - name: data
+          mountPath: /vault/data
+        - name: tls
+          mountPath: /vault/tls
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+      
+      volumes:
+      - name: config
+        configMap:
+          name: vault-config
+      - name: tls
+        secret:
+          secretName: vault-tls
+      - name: tmp
+        emptyDir: {}
+  
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      storageClassName: standard
+      resources:
+        requests:
+          storage: 20Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vault
+  namespace: vault
+  labels:
+    app: vault
+spec:
+  type: ClusterIP
+  clusterIP: None  # Headless for StatefulSet
+  ports:
+  - port: 8200
+    targetPort: 8200
+    name: http
+  selector:
+    app: vault
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vault-lb
+  namespace: vault
+spec:
+  type: LoadBalancer
+  ports:
+  - port: 8200
+    targetPort: 8200
+  selector:
+    app: vault
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vault
+  namespace: vault
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vault
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get", "list"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vault
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vault
+subjects:
+- kind: ServiceAccount
+  name: vault
+  namespace: vault
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vault-network-policy
+  namespace: vault
+spec:
+  podSelector:
+    matchLabels:
+      app: vault
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: viralvine
+    - podSelector:
+        matchLabels:
+          app: vault-agent
+    ports:
+    - protocol: TCP
+      port: 8200
+  egress:
+  - to:
+    - namespaceSelector: {}
+    ports:
+    - protocol: TCP
+      port: 53
+    - protocol: UDP
+      port: 53
+  - to:
+    - podSelector:
+        matchLabels:
+          app: vault
+    ports:
+    - protocol: TCP
+      port: 8200
+    - protocol: TCP
+      port: 8201

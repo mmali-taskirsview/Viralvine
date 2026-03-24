@@ -1,0 +1,240 @@
+# Staging environment overrides
+# Usage: helm install viralvine ./viralvine -f values-staging.yaml
+
+global:
+  environment: staging
+  domain: staging.viralvine.app
+
+api:
+  replicaCount: 2
+
+  image:
+    tag: staging
+    pullPolicy: IfNotPresent
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+  env:
+    RUST_LOG: "debug,actix_web=info,sqlx=warn,viralvine=debug"
+    DATABASE_POOL_SIZE: "20"
+    JWT_EXPIRY_HOURS: "24"
+    MODERATION_AUTO_APPROVE_THRESHOLD: "15"
+    ANALYTICS_REFRESH_INTERVAL_SECONDS: "300"
+    ENABLE_ADMIN_FEATURES: "true"
+    REQUEST_TIMEOUT_SECONDS: "30"
+    MAX_REQUEST_BODY_SIZE_MB: "50"
+    QUERY_CACHE_TTL_SECONDS: "300"
+    LOG_FORMAT: "json"
+    AWS_REGION: "ap-southeast-1"
+    CORS_ORIGINS: "https://staging.viralvine.app,https://api-staging.viralvine.app"
+
+  ingress:
+    enabled: true
+    hosts:
+      - host: api-staging.viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: viralvine-api-staging-tls
+        hosts:
+          - api-staging.viralvine.app
+
+  livenessProbe:
+    initialDelaySeconds: 30
+    periodSeconds: 15
+
+  readinessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 5
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+frontend:
+  replicaCount: 2
+
+  image:
+    tag: staging
+    pullPolicy: IfNotPresent
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 4
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: 85
+
+  ingress:
+    enabled: true
+    hosts:
+      - host: staging.viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: viralvine-web-staging-tls
+        hosts:
+          - staging.viralvine.app
+
+  env:
+    NEXT_PUBLIC_API_URL: "https://api-staging.viralvine.app"
+    NEXT_PUBLIC_SENTRY_ENV: "staging"
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+database:
+  replicaCount: 1
+
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 2Gi
+    limits:
+      cpu: 1500m
+      memory: 3Gi
+
+  persistence:
+    size: 100Gi
+    storageClass: "standard"
+
+  config:
+    sharedBuffers: "1GB"
+    effectiveCacheSize: "6GB"
+    maxConnections: "100"
+    walKeepSize: "1GB"
+
+  backup:
+    enabled: true
+    schedule: "0 2 * * *"
+    retention: 14  # 2 weeks
+    s3Enabled: false
+
+  maintenance:
+    enabled: true
+    schedule: "0 3 * * 0"
+
+redis:
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+  persistence:
+    size: 30Gi
+
+  config:
+    maxmemory: "512mb"
+
+prometheus:
+  replicaCount: 1
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: 1000m
+      memory: 3Gi
+
+  persistence:
+    size: 50Gi
+
+  config:
+    scrapeInterval: "15s"
+    evaluationInterval: "15s"
+    retentionTime: "14d"
+
+alertmanager:
+  replicaCount: 2
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+  config:
+    slackEnabled: true
+    slackChannel: "#staging-alerts"
+    pagerdutyEnabled: false
+
+security:
+  networkPolicies:
+    enabled: true
+    defaultDeny: true
+
+  rbac:
+    create: true
+
+  resourceQuota:
+    enabled: true
+    cpu: "15"
+    memory: "30Gi"
+    pods: "50"
+
+  limitRange:
+    enabled: true
+
+  certManager:
+    enabled: true
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-staging
+
+  compression:
+    enabled: true
+    level: "4"
+
+  rateLimit:
+    enabled: true
+    requestsPerSecond: "500"
+    connectionsPerSecond: "50"
+
+backup:
+  enabled: true
+  schedule: "0 2 * * *"
+  retention: 14  # 2 weeks
+  compressionLevel: 6
+
+observability:
+  metrics:
+    enabled: true
+    interval: 30s
+  logging:
+    level: debug
+    format: json
+  tracing:
+    enabled: true

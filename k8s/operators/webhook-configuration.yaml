@@ -1,0 +1,188 @@
+---
+# ValidatingWebhookConfiguration for ViralVineDeployment CRD
+# Validates custom resources before they are persisted to etcd
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: viralvinedeployment-validation
+  namespace: viralvine-system
+webhooks:
+  - name: validate-viralvinedeployment.viralvine.io
+    clientConfig:
+      service:
+        name: viralvine-operator-webhook
+        namespace: viralvine-system
+        path: "/validate/viralvinedeployment"
+      caBundle: "" # Populated by cert-manager
+    rules:
+      - operations: ["CREATE", "UPDATE"]
+        apiGroups: ["viralvine.io"]
+        apiVersions: ["v1"]
+        resources: ["viralvinedeployments"]
+        scope: "Namespaced"
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Fail
+    timeoutSeconds: 10
+    namespaceSelector:
+      matchExpressions:
+        - key: viralvine.io/webhook-enabled
+          operator: In
+          values: ["true"]
+    rules:
+      - operations: ["CREATE", "UPDATE"]
+        apiGroups: ["viralvine.io"]
+        apiVersions: ["v1"]
+        resources: ["viralvinedeployments"]
+
+---
+# MutatingWebhookConfiguration for auto-injection of defaults
+# Mutates ViralVineDeployment specs to inject defaults based on environment
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: viralvinedeployment-mutation
+spec:
+  webhooks:
+    - name: mutate-viralvinedeployment.viralvine.io
+      clientConfig:
+        service:
+          name: viralvine-operator-webhook
+          namespace: viralvine-system
+          path: "/mutate/viralvinedeployment"
+        caBundle: "" # Populated by cert-manager
+      rules:
+        - operations: ["CREATE", "UPDATE"]
+          apiGroups: ["viralvine.io"]
+          apiVersions: ["v1"]
+          resources: ["viralvinedeployments"]
+          scope: "Namespaced"
+      admissionReviewVersions: ["v1"]
+      sideEffects: None
+      failurePolicy: Ignore
+      timeoutSeconds: 5
+      namespaceSelector:
+        matchExpressions:
+          - key: viralvine.io/webhook-enabled
+            operator: In
+            values: ["true"]
+      reinvocationPolicy: IfNeeded
+
+---
+# Service for webhook endpoints
+apiVersion: v1
+kind: Service
+metadata:
+  name: viralvine-operator-webhook
+  namespace: viralvine-system
+  labels:
+    app: viralvine-operator
+    component: webhook
+spec:
+  ports:
+    - name: webhook
+      port: 443
+      targetPort: 9443
+      protocol: TCP
+  selector:
+    app: viralvine-operator
+  type: ClusterIP
+
+---
+# Certificate for webhook (requires cert-manager)
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: viralvine-operator-webhook-cert
+  namespace: viralvine-system
+spec:
+  secretName: viralvine-webhook-certs
+  duration: 2160h # 90 days
+  renewBefore: 720h # 30 days
+  commonName: viralvine-operator-webhook.viralvine-system.svc
+  dnsNames:
+    - viralvine-operator-webhook
+    - viralvine-operator-webhook.viralvine-system
+    - viralvine-operator-webhook.viralvine-system.svc
+    - viralvine-operator-webhook.viralvine-system.svc.cluster.local
+  issuerRef:
+    name: viralvine-webhook-issuer
+    kind: Issuer
+
+---
+# Self-signed Issuer for webhook certificate
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: viralvine-webhook-issuer
+  namespace: viralvine-system
+spec:
+  selfSigned: {}
+
+---
+# ClusterRole for webhook operations
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: viralvine-webhook
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+  - apiGroups: ["viralvine.io"]
+    resources: ["viralvinedeployments", "viralvinedeployments/status"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch"]
+
+---
+# ClusterRoleBinding for webhook
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: viralvine-webhook
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: viralvine-webhook
+subjects:
+  - kind: ServiceAccount
+    name: viralvine-operator
+    namespace: viralvine-system
+
+---
+# NetworkPolicy for webhook service
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: viralvine-webhook-access
+  namespace: viralvine-system
+spec:
+  podSelector:
+    matchLabels:
+      app: viralvine-operator
+      component: webhook
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-system
+      ports:
+        - protocol: TCP
+          port: 9443
+    - from:
+        - podSelector:
+            matchLabels:
+              app: viralvine-operator
+      ports:
+        - protocol: TCP
+          port: 9443

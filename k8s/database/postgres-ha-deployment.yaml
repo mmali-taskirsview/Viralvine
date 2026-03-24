@@ -1,0 +1,757 @@
+---
+# PgBouncer Deployment - Connection Pooling
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgbouncer
+  namespace: viralvine
+  labels:
+    app: pgbouncer
+    component: database
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: pgbouncer
+  template:
+    metadata:
+      labels:
+        app: pgbouncer
+    spec:
+      containers:
+      - name: pgbouncer
+        image: pgbouncer:1.21-alpine
+        ports:
+        - containerPort: 6432
+          name: pool
+          protocol: TCP
+        env:
+        - name: PGBOUNCER_POOL_MODE
+          value: "transaction"
+        resources:
+          requests:
+            cpu: 250m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        volumeMounts:
+        - name: pgbouncer-config
+          mountPath: /etc/pgbouncer
+          readOnly: true
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "psql -h localhost -p 6432 -U pgbouncer_admin -d pgbouncer -c 'SELECT 1' || exit 1"
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "psql -h localhost -p 6432 -U pgbouncer_admin -d pgbouncer -c 'SELECT 1' || exit 1"
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: pgbouncer-config
+        configMap:
+          name: pgbouncer-config
+          defaultMode: 0644
+
+---
+# PgBouncer Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: pgbouncer
+  namespace: viralvine
+  labels:
+    app: pgbouncer
+spec:
+  selector:
+    app: pgbouncer
+  ports:
+  - name: pool
+    port: 6432
+    targetPort: 6432
+  type: ClusterIP
+
+---
+# PostgreSQL Primary Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-primary
+  namespace: viralvine
+  labels:
+    app: postgres
+    role: primary
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+      role: primary
+  template:
+    metadata:
+      labels:
+        app: postgres
+        role: primary
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:16-alpine
+        ports:
+        - containerPort: 5432
+          name: postgres
+        env:
+        - name: POSTGRES_DB
+          value: viralvine
+        - name: POSTGRES_USER
+          value: viralvine
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-credentials
+              key: password
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        resources:
+          requests:
+            cpu: 1000m
+            memory: 2Gi
+          limits:
+            cpu: 2000m
+            memory: 4Gi
+        volumeMounts:
+        - name: postgres-data
+          mountPath: /var/lib/postgresql/data
+        - name: postgres-config
+          mountPath: /etc/postgresql/postgresql.conf
+          subPath: postgresql.conf
+          readOnly: true
+        - name: postgres-hba
+          mountPath: /etc/postgresql/pg_hba.conf
+          subPath: pg_hba.conf
+          readOnly: true
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "pg_isready -U viralvine"
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "pg_isready -U viralvine"
+          initialDelaySeconds: 10
+          periodSeconds: 5
+      volumes:
+      - name: postgres-data
+        emptyDir: {}
+      - name: postgres-config
+        configMap:
+          name: postgres-config
+      - name: postgres-hba
+        configMap:
+          name: postgres-hba-config
+
+---
+# PostgreSQL Primary Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-primary
+  namespace: viralvine
+  labels:
+    app: postgres
+    role: primary
+spec:
+  selector:
+    app: postgres
+    role: primary
+  ports:
+  - name: postgres
+    port: 5432
+    targetPort: 5432
+  type: ClusterIP
+  clusterIP: None  # Headless service for direct access
+
+---
+# PostgreSQL Replica 1 Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-replica-1
+  namespace: viralvine
+  labels:
+    app: postgres
+    role: replica
+    replica-id: "1"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+      role: replica
+      replica-id: "1"
+  template:
+    metadata:
+      labels:
+        app: postgres
+        role: replica
+        replica-id: "1"
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:16-alpine
+        ports:
+        - containerPort: 5432
+          name: postgres
+        env:
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        - name: REPLICA_USER
+          value: replica_user
+        - name: REPLICA_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-replica-creds
+              key: password
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            cpu: 1000m
+            memory: 2Gi
+        volumeMounts:
+        - name: postgres-data
+          mountPath: /var/lib/postgresql/data
+        - name: postgres-replica-config
+          mountPath: /etc/postgresql/postgresql.conf
+          subPath: postgresql.conf
+          readOnly: true
+        - name: init-script
+          mountPath: /docker-entrypoint-initdb.d
+          readOnly: true
+        lifecycle:
+          postStart:
+            exec:
+              command:
+              - /bin/sh
+              - -c
+              - |
+                echo "standby_mode = 'on'" >> /var/lib/postgresql/data/pgdata/recovery.conf
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "pg_isready -U replica_user"
+          initialDelaySeconds: 60
+          periodSeconds: 10
+      volumes:
+      - name: postgres-data
+        emptyDir: {}
+      - name: postgres-replica-config
+        configMap:
+          name: postgres-replica-config
+      - name: init-script
+        configMap:
+          name: postgres-replica-init
+
+---
+# PostgreSQL Replica 1 Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-replica-1
+  namespace: viralvine
+  labels:
+    app: postgres
+    role: replica
+spec:
+  selector:
+    app: postgres
+    role: replica
+    replica-id: "1"
+  ports:
+  - name: postgres
+    port: 5432
+    targetPort: 5432
+  type: ClusterIP
+
+---
+# PostgreSQL Replica 2 Deployment (for read scaling)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-replica-2
+  namespace: viralvine
+  labels:
+    app: postgres
+    role: replica
+    replica-id: "2"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+      role: replica
+      replica-id: "2"
+  template:
+    metadata:
+      labels:
+        app: postgres
+        role: replica
+        replica-id: "2"
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:16-alpine
+        ports:
+        - containerPort: 5432
+          name: postgres
+        env:
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        - name: REPLICA_USER
+          value: replica_user
+        - name: REPLICA_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-replica-creds
+              key: password
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            cpu: 1000m
+            memory: 2Gi
+        volumeMounts:
+        - name: postgres-data
+          mountPath: /var/lib/postgresql/data
+        - name: postgres-replica-config
+          mountPath: /etc/postgresql/postgresql.conf
+          subPath: postgresql.conf
+          readOnly: true
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "pg_isready -U replica_user"
+          initialDelaySeconds: 60
+          periodSeconds: 10
+      volumes:
+      - name: postgres-data
+        emptyDir: {}
+      - name: postgres-replica-config
+        configMap:
+          name: postgres-replica-config
+
+---
+# PostgreSQL Replica 2 Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-replica-2
+  namespace: viralvine
+  labels:
+    app: postgres
+    role: replica
+spec:
+  selector:
+    app: postgres
+    role: replica
+    replica-id: "2"
+  ports:
+  - name: postgres
+    port: 5432
+    targetPort: 5432
+  type: ClusterIP
+
+---
+# Database Sharding Router StatefulSet (8 shards)
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-shards
+  namespace: viralvine
+  labels:
+    app: postgres-shard
+spec:
+  serviceName: postgres-shards
+  replicas: 8
+  selector:
+    matchLabels:
+      app: postgres-shard
+  template:
+    metadata:
+      labels:
+        app: postgres-shard
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:16-alpine
+        ports:
+        - containerPort: 5432
+          name: postgres
+        env:
+        - name: POSTGRES_DB
+          value: viralvine
+        - name: POSTGRES_USER
+          value: viralvine
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-credentials
+              key: password
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            cpu: 1000m
+            memory: 2Gi
+        volumeMounts:
+        - name: postgres-data
+          mountPath: /var/lib/postgresql/data
+        - name: postgres-shard-config
+          mountPath: /etc/postgresql/postgresql.conf
+          subPath: postgresql.conf
+          readOnly: true
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "pg_isready -U viralvine"
+          initialDelaySeconds: 30
+          periodSeconds: 10
+  volumeClaimTemplates:
+  - metadata:
+      name: postgres-data
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      storageClassName: fast-ssd
+      resources:
+        requests:
+          storage: 10Gi
+
+---
+# Sharding Router Service (distributes queries to shards)
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-shards
+  namespace: viralvine
+  labels:
+    app: postgres-shard
+spec:
+  selector:
+    app: postgres-shard
+  ports:
+  - name: postgres
+    port: 5432
+    targetPort: 5432
+  type: ClusterIP
+  clusterIP: None  # Headless service
+
+---
+# Sharding Router Deployment (application-level sharding broker)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: database-router
+  namespace: viralvine
+  labels:
+    app: database-router
+    component: database
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: database-router
+  template:
+    metadata:
+      labels:
+        app: database-router
+    spec:
+      containers:
+      - name: router
+        image: viralvine/database-router:latest
+        ports:
+        - containerPort: 3001
+          name: http
+        env:
+        - name: NODE_ENV
+          value: production
+        - name: SHARD_COUNT
+          value: "8"
+        - name: SHARD_PREFIX
+          value: "postgres-shard-"
+        - name: DB_USER
+          value: viralvine
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-credentials
+              key: password
+        - name: REDIS_HOST
+          value: redis
+        - name: REDIS_PORT
+          value: "6379"
+        resources:
+          requests:
+            cpu: 250m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3001
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 3001
+          initialDelaySeconds: 5
+          periodSeconds: 5
+
+---
+# Database Router Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: database-router
+  namespace: viralvine
+  labels:
+    app: database-router
+spec:
+  selector:
+    app: database-router
+  ports:
+  - name: http
+    port: 3001
+    targetPort: 3001
+  type: ClusterIP
+
+---
+# PostgreSQL ConfigMap (Primary Settings)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-config
+  namespace: viralvine
+data:
+  postgresql.conf: |
+    # ViralVine PostgreSQL Configuration
+    
+    # Replication Settings
+    wal_level = replica
+    max_wal_senders = 10
+    wal_keep_size = 1GB
+    hot_standby = on
+    hot_standby_feedback = on
+    synchronous_commit = remote_apply
+    synchronous_standby_names = 'replica_1,replica_2'
+    
+    # Connection Settings
+    max_connections = 200
+    shared_buffers = 256MB
+    effective_cache_size = 1GB
+    
+    # Query Optimization
+    work_mem = 16MB
+    maintenance_work_mem = 64MB
+    random_page_cost = 1.1
+    
+    # Logging
+    logging_collector = on
+    log_directory = 'pg_log'
+    log_statement = 'all'
+    log_min_duration_statement = 500
+
+---
+# PostgreSQL pg_hba.conf ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-hba-config
+  namespace: viralvine
+data:
+  pg_hba.conf: |
+    # PostgreSQL Client Authentication Configuration
+    local   all             all                                     trust
+    host    all             all             127.0.0.1/32            md5
+    host    all             all             ::1/128                 md5
+    host    replication     replica_user    postgres-replica-1.viralvine.svc.cluster.local  md5
+    host    replication     replica_user    postgres-replica-2.viralvine.svc.cluster.local  md5
+    host    all             all             0.0.0.0/0               md5
+
+---
+# PostgreSQL Replica Configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-replica-config
+  namespace: viralvine
+data:
+  postgresql.conf: |
+    # ViralVine PostgreSQL Replica Configuration
+    
+    # Recovery Settings
+    recovery_min_apply_delay = 0
+    recovery_prefetch = 'try'
+    
+    # Connection Settings
+    max_connections = 200
+    shared_buffers = 256MB
+    
+    # Hot Standby for Read Queries
+    hot_standby = on
+    hot_standby_feedback = on
+    
+    # Logging
+    log_statement = 'all'
+    log_min_duration_statement = 500
+
+---
+# PostgreSQL Replica Init Script
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-replica-init
+  namespace: viralvine
+data:
+  init-replication.sh: |
+    #!/bin/bash
+    set -e
+    
+    if [ ! -z "${REPLICA_USER}" ]; then
+      export PGPASSWORD="${REPLICA_PASSWORD}"
+      pg_basebackup \
+        --host=postgres-primary.viralvine.svc.cluster.local \
+        --username=${REPLICA_USER} \
+        --pgdata=${PGDATA} \
+        --wal-method=stream \
+        --write-recovery-conf
+    fi
+
+---
+# PostgreSQL Shard Configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-shard-config
+  namespace: viralvine
+data:
+  postgresql.conf: |
+    # ViralVine PostgreSQL Shard Configuration
+    
+    # Connection Settings
+    max_connections = 100
+    shared_buffers = 256MB
+    effective_cache_size = 512MB
+    
+    # Query Optimization
+    work_mem = 16MB
+    random_page_cost = 1.1
+    
+    # Logging
+    log_statement = 'all'
+    log_min_duration_statement = 500
+
+---
+# NetworkPolicy for Database Access
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: database-network-policy
+  namespace: viralvine
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          component: backend
+    ports:
+    - protocol: TCP
+      port: 5432
+  - from:
+    - podSelector:
+        matchLabels:
+          app: pgbouncer
+    ports:
+    - protocol: TCP
+      port: 5432
+
+---
+# PersistentVolume for Database Storage
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: fast-ssd
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  type: pd-ssd
+
+---
+# Database Backup CronJob
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: database-backup
+  namespace: viralvine
+spec:
+  schedule: "0 2 * * *"  # 2 AM daily
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+          - name: backup
+            image: postgres:16-alpine
+            command:
+            - /bin/sh
+            - -c
+            - |
+              export PGPASSWORD=$DB_PASSWORD
+              pg_dump -h postgres-primary -U viralvine -d viralvine -Fc \
+                | gzip > /backups/viralvine-$(date +\%Y\%m\%d-\%H\%M\%S).dump.gz
+            env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: password
+            volumeMounts:
+            - name: backups
+              mountPath: /backups
+          volumes:
+          - name: backups
+            hostPath:
+              path: /mnt/backups
+              type: DirectoryOrCreate
+          restartPolicy: OnFailure

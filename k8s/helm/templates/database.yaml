@@ -1,0 +1,192 @@
+{{- if .Values.database.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: viralvine-db
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    app: viralvine-db
+spec:
+  ports:
+    - port: {{ .Values.database.service.port }}
+      targetPort: 5432
+  {{- if .Values.database.service.headless }}
+  clusterIP: None
+  {{- end }}
+  selector:
+    app: viralvine-db
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: viralvine-db
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    app: viralvine-db
+spec:
+  serviceName: viralvine-db
+  replicas: {{ .Values.database.replicaCount }}
+  selector:
+    matchLabels:
+      app: viralvine-db
+  template:
+    metadata:
+      labels:
+        app: viralvine-db
+    spec:
+      securityContext:
+        fsGroup: 999
+      containers:
+        - name: postgres
+          image: "{{ .Values.global.imageRegistry }}/{{ .Values.database.image.repository }}:{{ .Values.database.image.tag }}"
+          imagePullPolicy: {{ .Values.database.image.pullPolicy }}
+          ports:
+            - containerPort: 5432
+              name: postgres
+          env:
+            - name: POSTGRES_DB
+              value: {{ .Values.database.postgresqlDatabase }}
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DATABASE_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DATABASE_PASSWORD
+            - name: POSTGRES_INITDB_ARGS
+              value: "-c shared_buffers={{ .Values.database.config.sharedBuffers }} -c effective_cache_size={{ .Values.database.config.effectiveCacheSize }} -c max_connections={{ .Values.database.config.maxConnections }}"
+          resources:
+            {{- toYaml .Values.database.resources | nindent 12 }}
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -U $POSTGRES_USER
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - pg_isready -U $POSTGRES_USER
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
+          volumeMounts:
+            - name: postgres-storage
+              mountPath: /var/lib/postgresql/data
+              subPath: postgres
+            - name: postgres-config
+              mountPath: /etc/postgresql
+      volumes:
+        - name: postgres-config
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-storage
+      spec:
+        accessModes: [ "{{ .Values.database.persistence.accessMode }}" ]
+        storageClassName: {{ .Values.database.persistence.storageClass }}
+        resources:
+          requests:
+            storage: {{ .Values.database.persistence.size }}
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: viralvine-db-init
+  namespace: {{ .Values.global.namespace }}
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      serviceAccountName: viralvine-api
+      restartPolicy: Never
+      containers:
+        - name: db-init
+          image: "{{ .Values.global.imageRegistry }}/{{ .Values.database.image.repository }}:{{ .Values.database.image.tag }}"
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -e
+              echo "Waiting for database to be ready..."
+              until pg_isready -h viralvine-db -p 5432; do
+                echo "Waiting..."
+                sleep 5
+              done
+              echo "Database is ready!"
+              
+              PGPASSWORD=$DATABASE_PASSWORD psql -h viralvine-db -U $DATABASE_USER -d {{ .Values.database.postgresqlDatabase }} << EOF
+              
+              CREATE TABLE IF NOT EXISTS users (
+                id SERIAL PRIMARY KEY,
+                email VARCHAR(255) UNIQUE NOT NULL,
+                username VARCHAR(100) UNIQUE NOT NULL,
+                password_hash VARCHAR(255) NOT NULL,
+                first_name VARCHAR(100),
+                last_name VARCHAR(100),
+                role VARCHAR(50) DEFAULT 'user',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+              );
+              
+              CREATE TABLE IF NOT EXISTS reports (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES users(id),
+                title VARCHAR(255) NOT NULL,
+                description TEXT NOT NULL,
+                division VARCHAR(100) NOT NULL,
+                district VARCHAR(100),
+                category VARCHAR(50) NOT NULL,
+                status VARCHAR(50) DEFAULT 'pending',
+                risk_score FLOAT,
+                latitude FLOAT,
+                longitude FLOAT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                published_at TIMESTAMP
+              );
+              
+              CREATE TABLE IF NOT EXISTS facebook_posts (
+                id SERIAL PRIMARY KEY,
+                post_id VARCHAR(255) UNIQUE,
+                content TEXT,
+                author_id VARCHAR(255),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+              );
+              
+              CREATE INDEX IF NOT EXISTS idx_reports_division ON reports(division);
+              CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
+              CREATE INDEX IF NOT EXISTS idx_reports_created_at ON reports(created_at DESC);
+              CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+              CREATE INDEX IF NOT EXISTS idx_facebook_posts_post_id ON facebook_posts(post_id);
+              
+              GRANT ALL PRIVILEGES ON DATABASE {{ .Values.database.postgresqlDatabase }} TO $DATABASE_USER;
+              
+              EOF
+              
+              echo "Database initialized successfully!"
+          env:
+            - name: DATABASE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DATABASE_USER
+            - name: DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DATABASE_PASSWORD
+{{- end }}

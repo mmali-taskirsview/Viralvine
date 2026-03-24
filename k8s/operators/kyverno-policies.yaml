@@ -1,0 +1,506 @@
+---
+# Kyverno ClusterPolicy: Require authenticated image registries
+# Only allows images from approved registries to prevent supply chain attacks
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-approved-registries
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Require Approved Image Registries"
+    policies.kyverno.io/category: "Security"
+    policies.kyverno.io/severity: "high"
+    policies.kyverno.io/description: "Only allow container images from approved registries"
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+  - name: validate-registry
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+        - Job
+        - CronJob
+    validate:
+      message: "Images must be from approved registries: gcr.io, quay.io, docker.io, viralvine/"
+      pattern:
+        spec:
+          =(containers):
+          - image: "gcr.io/* | quay.io/* | docker.io/* | viralvine/* | localhost:*"
+      anyPattern:
+      - spec:
+          ephemeralContainers:
+          - image: "gcr.io/* | quay.io/* | docker.io/* | viralvine/* | localhost:*"
+
+---
+# Kyverno ClusterPolicy: Require image signature verification
+# Ensures all production images are cryptographically signed
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-image-signature
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Require Image Signature"
+    policies.kyverno.io/category: "Security"
+    policies.kyverno.io/severity: "critical"
+    policies.kyverno.io/description: "Require container images to be signed"
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+  - name: verify-signature
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    validate:
+      message: "Container images must be cryptographically signed"
+      pattern:
+        spec:
+          =(containers):
+          - image: "!*/test*" # Allow test images without signature
+
+---
+# Kyverno ClusterPolicy: Enforce non-root containers
+# Prevents privilege escalation attacks
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-non-root
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Require Non-Root"
+    policies.kyverno.io/category: "Pod Security"
+    policies.kyverno.io/severity: "high"
+    policies.kyverno.io/description: "Require containers to run as non-root"
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+  - name: check-runAsNonRoot
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+        - Job
+        - CronJob
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    validate:
+      message: "Running as root is not permitted. Set securityContext: {runAsNonRoot: true}"
+      pattern:
+        spec:
+          =(containers):
+          - securityContext:
+              runAsNonRoot: true
+      anyPattern:
+      - spec:
+          securityContext:
+            runAsNonRoot: true
+
+---
+# Kyverno ClusterPolicy: Require read-only root filesystem
+# Reduces attack surface by preventing modifications to root FS
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-readonly-root-fs
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Require Read-only Root Filesystem"
+    policies.kyverno.io/category: "Pod Security"
+    policies.kyverno.io/severity: "medium"
+    policies.kyverno.io/description: "Require containers to have read-only root filesystem"
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+  - name: check-readOnlyRootFilesystem
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+        - Job
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    validate:
+      message: "Read-only root filesystem is required. Set securityContext: {readOnlyRootFilesystem: true}"
+      pattern:
+        spec:
+          =(containers):
+          - securityContext:
+              readOnlyRootFilesystem: true
+
+---
+# Kyverno ClusterPolicy: Require resource limits and requests
+# Prevents resource exhaustion and ensures fair resource allocation
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-resource-limits
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Require Resource Limits and Requests"
+    policies.kyverno.io/category: "Best Practice"
+    policies.kyverno.io/severity: "high"
+    policies.kyverno.io/description: "Require all containers to specify resource limits and requests"
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+  - name: validate-resources
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+        - Job
+        - CronJob
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    validate:
+      message: "CPU and memory limits and requests are required"
+      pattern:
+        spec:
+          =(containers):
+          - resources:
+              limits:
+                memory: "?*"
+                cpu: "?*"
+              requests:
+                memory: "?*"
+                cpu: "?*"
+
+---
+# Kyverno ClusterPolicy: Disallow privilege escalation
+# Prevents containers from gaining elevated privileges
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privilege-escalation
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Disallow Privilege Escalation"
+    policies.kyverno.io/category: "Pod Security"
+    policies.kyverno.io/severity: "high"
+    policies.kyverno.io/description: "Prevent privilege escalation in containers"
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+  - name: check-allowPrivilegeEscalation
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+        - Job
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    validate:
+      message: "Privilege escalation is not allowed. Set securityContext: {allowPrivilegeEscalation: false}"
+      pattern:
+        spec:
+          =(containers):
+          - securityContext:
+              allowPrivilegeEscalation: false
+
+---
+# Kyverno ClusterPolicy: Require NetworkPolicy
+# Ensures network segmentation is configured
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-network-policy
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Require NetworkPolicy"
+    policies.kyverno.io/category: "Network Security"
+    policies.kyverno.io/severity: "high"
+    policies.kyverno.io/description: "Require NetworkPolicy for workload isolation"
+spec:
+  validationFailureAction: audit
+  background: true
+  rules:
+  - name: check-networkpolicy
+    match:
+      resources:
+        kinds:
+        - Namespace
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+          - default
+    validate:
+      message: "Namespace must have NetworkPolicy resources defined"
+      pattern:
+        metadata:
+          labels:
+            network-policy: "?*"
+
+---
+# Kyverno ClusterPolicy: Require RBAC
+# Ensures services use service accounts with proper roles
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-rbac
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Require RBAC"
+    policies.kyverno.io/category: "Access Control"
+    policies.kyverno.io/severity: "high"
+    policies.kyverno.io/description: "Require RBAC for service accounts"
+spec:
+  validationFailureAction: audit
+  background: true
+  rules:
+  - name: check-serviceaccount
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    validate:
+      message: "Pod must specify a serviceAccountName"
+      pattern:
+        spec:
+          serviceAccountName: "?*"
+
+---
+# Kyverno ClusterPolicy: Disallow privileged containers
+# Prevents containers from running in privileged mode
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-privileged
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Disallow Privileged Containers"
+    policies.kyverno.io/category: "Pod Security"
+    policies.kyverno.io/severity: "critical"
+    policies.kyverno.io/description: "Prevent containers from running in privileged mode"
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+  - name: check-privileged
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+        - Job
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    validate:
+      message: "Privileged containers are not allowed"
+      pattern:
+        spec:
+          =(containers):
+          - securityContext:
+              privileged: false | null
+
+---
+# Kyverno ClusterPolicy: Require drop capabilities
+# Ensures Linux capabilities are dropped for security
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-drop-capabilities
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Require Drop Capabilities"
+    policies.kyverno.io/category: "Pod Security"
+    policies.kyverno.io/severity: "high"
+    policies.kyverno.io/description: "Require all Linux capabilities to be dropped"
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+  - name: check-drop-capabilities
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+        - Job
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    validate:
+      message: "All Linux capabilities must be dropped"
+      pattern:
+        spec:
+          =(containers):
+          - securityContext:
+              capabilities:
+                drop:
+                - ALL
+
+---
+# Kyverno ClusterPolicy: Restrict volume types
+# Only allows safe volume types (prevents hostPath, local, etc.)
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: restrict-volume-types
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Restrict Volume Types"
+    policies.kyverno.io/category: "Storage Security"
+    policies.kyverno.io/severity: "high"
+    policies.kyverno.io/description: "Restrict volume types to safe options only"
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+  - name: validate-volume-types
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    validate:
+      message: "Host and local volumes are not allowed. Allowed types: emptyDir, configMap, secret, persistentVolumeClaim"
+      pattern:
+        spec:
+          =(volumes):
+          - name: "?*"
+            X(hostPath): null
+            X(local): null
+            X(nodeAffinity): null
+
+---
+# Kyverno ClusterPolicy: Require namespace labels
+# Ensures proper namespace labeling for management
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-namespace-labels
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Require Namespace Labels"
+    policies.kyverno.io/category: "Best Practice"
+    policies.kyverno.io/severity: "medium"
+    policies.kyverno.io/description: "Require namespaces to have required labels"
+spec:
+  validationFailureAction: audit
+  background: true
+  rules:
+  - name: check-labels
+    match:
+      resources:
+        kinds:
+        - Namespace
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+          - default
+    validate:
+      message: "Namespace must have labels: app, environment"
+      pattern:
+        metadata:
+          labels:
+            app: "?*"
+            environment: "?*"
+
+---
+# Kyverno ClusterPolicy: Require container security context
+# Mutation rule: Adds default security context to containers if missing
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: add-security-context
+  namespace: kyverno
+  annotations:
+    policies.kyverno.io/title: "Add Security Context"
+    policies.kyverno.io/category: "Pod Security"
+    policies.kyverno.io/severity: "medium"
+    policies.kyverno.io/description: "Automatically add security context to containers"
+spec:
+  background: true
+  rules:
+  - name: add-securitycontext
+    match:
+      resources:
+        kinds:
+        - Pod
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+        - Job
+        excludeResources:
+          namespaces:
+          - kyverno
+          - kube-system
+          - kube-public
+    mutate:
+      patchStrategicMerge:
+        spec:
+          containers:
+          - (name): "?*"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: false
+              runAsNonRoot: true
+              runAsUser: 1000

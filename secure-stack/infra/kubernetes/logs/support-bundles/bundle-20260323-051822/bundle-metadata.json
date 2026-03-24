@@ -1,0 +1,13 @@
+﻿{
+    "generatedAt":  "2026-03-23T05:18:23.3749997-07:00",
+    "bundleDirectory":  "D:\\product\\viralvine\\secure-stack\\infra\\kubernetes\\logs\\support-bundles\\bundle-20260323-051822",
+    "statusExitCode":  1,
+    "ready":  false,
+    "files":  [
+                  "bundle-metadata.json",
+                  "ml-env-report-20260323-051822.md",
+                  "next-steps.txt",
+                  "status.json",
+                  "summary.txt"
+              ]
+}

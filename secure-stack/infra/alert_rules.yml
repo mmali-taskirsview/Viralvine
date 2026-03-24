@@ -1,0 +1,298 @@
+# Prometheus Alert Rules for ViralVine
+# Defines alerting thresholds and conditions
+# Last Updated: March 14, 2026
+
+groups:
+  - name: viralvine_api
+    interval: 30s
+    rules:
+      # API Error Rate
+      - alert: HighErrorRate
+        expr: rate(http_requests_total{status=~"5.."}[5m]) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          service: viralvine-api
+        annotations:
+          summary: "High API error rate detected"
+          description: "Error rate is {{ $value | humanizePercentage }} (threshold: 5%)"
+          runbook_url: "https://wiki.internal/runbooks/high-error-rate"
+
+      # API Latency
+      - alert: HighLatency
+        expr: histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+          service: viralvine-api
+        annotations:
+          summary: "API latency is high"
+          description: "p95 latency is {{ $value }}s (threshold: 1s)"
+
+      # Request Rate Anomaly
+      - alert: UnusualRequestRate
+        expr: rate(http_requests_total[5m]) < 10
+        for: 10m
+        labels:
+          severity: warning
+          service: viralvine-api
+        annotations:
+          summary: "API request rate is unusually low"
+          description: "Requests/sec: {{ $value }} (expected: > 10)"
+
+      # Authentication Failures
+      - alert: HighAuthFailureRate
+        expr: rate(auth_failures_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: viralvine-api
+        annotations:
+          summary: "High authentication failure rate"
+          description: "Auth failures: {{ $value | humanizePercentage }} of requests"
+
+      # Database Connection Pool
+      - alert: DatabaseConnectionPoolExhausted
+        expr: pg_stat_activity_count > 90
+        for: 2m
+        labels:
+          severity: critical
+          service: postgresql
+        annotations:
+          summary: "Database connection pool near capacity"
+          description: "Active connections: {{ $value }}/100"
+
+      # Database Query Time
+      - alert: SlowDatabaseQueries
+        expr: histogram_quantile(0.95, rate(pg_query_duration_seconds_bucket[5m])) > 2
+        for: 5m
+        labels:
+          severity: warning
+          service: postgresql
+        annotations:
+          summary: "Slow database queries detected"
+          description: "p95 query time: {{ $value }}s"
+
+      # Database Replication Lag
+      - alert: HighReplicationLag
+        expr: pg_replication_lag_seconds > 10
+        for: 5m
+        labels:
+          severity: warning
+          service: postgresql
+        annotations:
+          summary: "Database replication lag is high"
+          description: "Lag: {{ $value }}s"
+
+  - name: infrastructure
+    interval: 30s
+    rules:
+      # CPU Utilization
+      - alert: HighCPUUsage
+        expr: (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 0.8
+        for: 10m
+        labels:
+          severity: warning
+          service: infrastructure
+        annotations:
+          summary: "High CPU utilization detected"
+          description: "CPU usage: {{ $value | humanizePercentage }}"
+
+      # Memory Utilization
+      - alert: HighMemoryUsage
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.85
+        for: 10m
+        labels:
+          severity: warning
+          service: infrastructure
+        annotations:
+          summary: "High memory utilization"
+          description: "Memory usage: {{ $value | humanizePercentage }}"
+
+      # Disk Space
+      - alert: LowDiskSpace
+        expr: (node_filesystem_avail_bytes{fstype=~"ext4|xfs"} / node_filesystem_size_bytes) < 0.1
+        for: 10m
+        labels:
+          severity: critical
+          service: infrastructure
+        annotations:
+          summary: "Low disk space"
+          description: "Available space: {{ $value | humanizePercentage }}"
+
+      # Disk I/O Wait
+      - alert: HighDiskIOWait
+        expr: avg(rate(node_cpu_seconds_total{mode="iowait"}[5m])) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+          service: infrastructure
+        annotations:
+          summary: "High disk I/O wait time"
+          description: "I/O wait: {{ $value | humanizePercentage }}"
+
+      # Network Errors
+      - alert: HighNetworkErrors
+        expr: rate(node_network_receive_errs_total[5m]) > 100 or rate(node_network_transmit_errs_total[5m]) > 100
+        for: 5m
+        labels:
+          severity: warning
+          service: infrastructure
+        annotations:
+          summary: "High network error rate"
+          description: "Network errors: {{ $value }}/sec"
+
+      # Instance Down
+      - alert: InstanceDown
+        expr: up{job!="prometheus"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: infrastructure
+        annotations:
+          summary: "Instance is down"
+          description: "{{ $labels.instance }} (job: {{ $labels.job }}) is unreachable"
+
+  - name: application_health
+    interval: 30s
+    rules:
+      # Health Check Failed
+      - alert: HealthCheckFailed
+        expr: up{job="viralvine-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: viralvine-api
+        annotations:
+          summary: "ViralVine API health check failed"
+          description: "{{ $labels.instance }} is not responding to health checks"
+
+      # Report Submission Failures
+      - alert: ReportSubmissionFailures
+        expr: rate(report_submission_failures_total[5m]) > 0.01
+        for: 5m
+        labels:
+          severity: warning
+          service: viralvine-api
+        annotations:
+          summary: "Report submission failures detected"
+          description: "Failure rate: {{ $value | humanizePercentage }}"
+
+      # Content Moderation Queue Backlog
+      - alert: ModerationQueueBacklog
+        expr: moderation_queue_depth > 1000
+        for: 10m
+        labels:
+          severity: warning
+          service: viralvine-api
+        annotations:
+          summary: "Content moderation queue has backlog"
+          description: "Queue depth: {{ $value }} reports"
+
+      # Facebook Integration Failures
+      - alert: FacebookIntegrationFailures
+        expr: rate(facebook_sync_failures_total[5m]) > 0.001
+        for: 10m
+        labels:
+          severity: warning
+          service: viralvine-api
+        annotations:
+          summary: "Facebook integration failures"
+          description: "Sync failure rate: {{ $value | humanizePercentage }}"
+
+  - name: security
+    interval: 30s
+    rules:
+      # Rate Limit Triggers
+      - alert: HighRateLimitHits
+        expr: rate(http_rate_limit_exceeded_total[5m]) > 100
+        for: 5m
+        labels:
+          severity: warning
+          service: viralvine-api
+        annotations:
+          summary: "High rate limit triggers detected"
+          description: "Rate limit hits: {{ $value }}/sec"
+
+      # Suspicious Login Activity
+      - alert: SuspiciousLoginActivity
+        expr: rate(auth_failed_high_attempts_total[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: viralvine-api
+        annotations:
+          summary: "Suspicious login activity detected"
+          description: "Failed auth attempts: {{ $value }}/sec"
+
+      # SQL Injection Attempt
+      - alert: PotentialSQLInjectionAttempt
+        expr: rate(security_sql_injection_detected_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: viralvine-api
+        annotations:
+          summary: "Potential SQL injection attempt detected"
+          description: "Blocked attempts: {{ $value }}/sec"
+
+      # Unauthorized Access Attempts
+      - alert: UnauthorizedAccessAttempts
+        expr: rate(http_response_forbidden_total[5m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+          service: viralvine-api
+        annotations:
+          summary: "Unauthorized access attempts detected"
+          description: "403 Forbidden: {{ $value }}/sec"
+
+  - name: database_backups
+    interval: 60s
+    rules:
+      # Backup Did Not Run
+      - alert: BackupDidNotRun
+        expr: time() - database_backup_timestamp_seconds > 86400
+        for: 5m
+        labels:
+          severity: critical
+          service: postgresql
+        annotations:
+          summary: "Database backup has not run in 24 hours"
+          description: "Last backup: {{ $value }} seconds ago"
+
+      # Backup File Too Large (indicates failure)
+      - alert: BackupSizeAnomaly
+        expr: abs(database_backup_size_bytes - avg_over_time(database_backup_size_bytes[7d])) > avg_over_time(database_backup_size_bytes[7d]) * 0.5
+        for: 5m
+        labels:
+          severity: warning
+          service: postgresql
+        annotations:
+          summary: "Database backup size anomaly"
+          description: "Current size: {{ $value | humanize }}B"
+
+  - name: cluster_health
+    interval: 30s
+    rules:
+      # All Replicas Down
+      - alert: AllReplicasDown
+        expr: count(up{job="viralvine-api"}) == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: viralvine-api
+        annotations:
+          summary: "All API replicas are down"
+          description: "No healthy API instances available"
+
+      # Cluster Consensus Lost
+      - alert: ClusterConsensusFailed
+        expr: etcd_server_has_leader == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: infrastructure
+        annotations:
+          summary: "Cluster consensus lost"
+          description: "etcd cluster has no leader"

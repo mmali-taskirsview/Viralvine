@@ -1,0 +1,326 @@
+# Production environment overrides
+# Usage: helm install viralvine ./viralvine -f values-prod.yaml
+
+global:
+  environment: production
+  domain: viralvine.app
+
+api:
+  replicaCount: 3
+
+  image:
+    tag: "1.0.0"  # Use specific version tag in prod
+    pullPolicy: IfNotPresent
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+    scaleUpPercent: 100
+    scaleUpPeriodSeconds: 15
+    scaleDownPercent: 50
+    scaleDownPeriodSeconds: 60
+    scaleDownStabilizationWindowSeconds: 300
+
+  env:
+    RUST_LOG: "info,actix_web=warn,sqlx=warn,viralvine=info"
+    DATABASE_POOL_SIZE: "15"
+    JWT_EXPIRY_HOURS: "24"
+    MODERATION_AUTO_APPROVE_THRESHOLD: "20"
+    ANALYTICS_REFRESH_INTERVAL_SECONDS: "600"
+    ENABLE_ADMIN_FEATURES: "false"
+    REQUEST_TIMEOUT_SECONDS: "20"
+    MAX_REQUEST_BODY_SIZE_MB: "10"
+    QUERY_CACHE_TTL_SECONDS: "600"
+    LOG_FORMAT: "json"
+    AWS_REGION: "ap-southeast-1"
+    CORS_ORIGINS: "https://viralvine.app,https://www.viralvine.app,https://admin.viralvine.app"
+
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
+      nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+      nginx.ingress.kubernetes.io/rate-limit: "1000"
+      nginx.ingress.kubernetes.io/limit-rps: "1000"
+    hosts:
+      - host: api.viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: viralvine-api-tls
+        hosts:
+          - api.viralvine.app
+
+  livenessProbe:
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    failureThreshold: 3
+
+  readinessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 5
+    failureThreshold: 2
+
+  startupProbe:
+    initialDelaySeconds: 0
+    periodSeconds: 2
+    failureThreshold: 30
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+
+  affinity:
+    podAntiAffinity:
+      preferred:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                    - viralvine-api
+            topologyKey: kubernetes.io/hostname
+
+frontend:
+  replicaCount: 2
+
+  image:
+    tag: "1.0.0"  # Use specific version tag
+    pullPolicy: IfNotPresent
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 5
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: 85
+
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    hosts:
+      - host: viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+      - host: www.viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+      - host: admin.viralvine.app
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: viralvine-web-tls
+        hosts:
+          - viralvine.app
+          - www.viralvine.app
+          - admin.viralvine.app
+
+  env:
+    NEXT_PUBLIC_API_URL: "https://api.viralvine.app"
+    NEXT_PUBLIC_SENTRY_ENV: "production"
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+database:
+  replicaCount: 1  # Consider replica in true prod setup
+
+  resources:
+    requests:
+      cpu: 1000m
+      memory: 2Gi
+    limits:
+      cpu: 2000m
+      memory: 4Gi
+
+  persistence:
+    size: 200Gi
+    storageClass: "standard"
+    # High-availability backup storage recommended
+
+  config:
+    sharedBuffers: "4GB"
+    effectiveCacheSize: "12GB"
+    maxConnections: "100"
+    walKeepSize: "1GB"
+    maxWalSenders: "5"
+    hotStandby: "on"
+
+  backup:
+    enabled: true
+    schedule: "0 2 * * *"  # 2 AM UTC daily
+    retention: 30  # 30 days
+    compressionLevel: 9
+    s3Enabled: true
+    s3Bucket: "viralvine-backups-prod"
+
+  maintenance:
+    enabled: true
+    schedule: "0 3 * * 0"  # Sunday 3 AM UTC
+
+redis:
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+  persistence:
+    enabled: true
+    size: 50Gi
+    storageClass: "fast-ssd"
+
+  config:
+    maxmemory: "1gb"
+    maxmemoryPolicy: "allkeys-lru"
+    aof: "yes"
+    aofFsync: "everysec"
+
+prometheus:
+  replicaCount: 1
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: 1000m
+      memory: 4Gi
+
+  persistence:
+    enabled: true
+    size: 100Gi
+    storageClass: "standard"
+
+  config:
+    scrapeInterval: "15s"
+    evaluationInterval: "15s"
+    retentionTime: "30d"
+
+alertmanager:
+  replicaCount: 2
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+  config:
+    slackEnabled: true
+    slackChannel: "#critical-alerts"
+    pagerdutyEnabled: true
+
+security:
+  networkPolicies:
+    enabled: true
+    defaultDeny: true
+
+  rbac:
+    create: true
+    serviceAccountName: viralvine-api
+
+  podSecurityPolicy:
+    enabled: true
+    name: viralvine-restricted
+
+  resourceQuota:
+    enabled: true
+    cpu: "20"
+    memory: "40Gi"
+    pods: "50"
+
+  limitRange:
+    enabled: true
+
+  certManager:
+    enabled: true
+    issuer: letsencrypt-prod
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/rate-limit: "1000"
+    nginx.ingress.kubernetes.io/limit-rps: "1000"
+
+  compression:
+    enabled: true
+    types: "gzip deflate brotli"
+    level: "6"
+
+  rateLimit:
+    enabled: true
+    requestsPerSecond: "1000"
+    connectionsPerSecond: "100"
+
+  timeout:
+    connect: "5s"
+    send: "60s"
+    read: "60s"
+
+backup:
+  enabled: true
+  schedule: "0 2 * * *"  # 2 AM UTC daily
+  retention: 30
+  compressionLevel: 9
+  location: /backups
+
+observability:
+  metrics:
+    enabled: true
+    interval: 30s
+  logging:
+    level: info
+    format: json
+  tracing:
+    enabled: false
+
+features:
+  adminEndpoints: false
+  facebookIngestion: true
+  analyticsRefresh: true
+  autoModeration: true
+
+nodeSelector:
+  workload: production
+
+tolerations: []

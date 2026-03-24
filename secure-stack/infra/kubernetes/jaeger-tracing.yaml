@@ -1,0 +1,461 @@
+---
+# Jaeger Distributed Tracing Setup for ViralVine Phase 15
+# Enables comprehensive observability across microservices
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: jaeger
+  labels:
+    app: jaeger
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jaeger-config
+  namespace: jaeger
+data:
+  sampling.json: |
+    {
+      "default_strategy": {
+        "type": "probabilistic",
+        "param": 1.0
+      },
+      "service_strategies": [
+        {
+          "service": "analytics-service",
+          "type": "ratelimiting",
+          "param": 10000
+        },
+        {
+          "service": "recommendations-service",
+          "type": "probabilistic",
+          "param": 0.1
+        },
+        {
+          "service": "moderation-service",
+          "type": "ratelimiting",
+          "param": 5000
+        },
+        {
+          "service": "api-gateway",
+          "type": "probabilistic",
+          "param": 0.5
+        }
+      ]
+    }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger-collector
+  namespace: jaeger
+  labels:
+    app: jaeger
+    component: collector
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: jaeger
+      component: collector
+  template:
+    metadata:
+      labels:
+        app: jaeger
+        component: collector
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "14269"
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - jaeger
+              topologyKey: kubernetes.io/hostname
+      
+      containers:
+      - name: jaeger-collector
+        image: jaegertracing/jaeger-collector:1.50
+        imagePullPolicy: IfNotPresent
+        
+        ports:
+        - name: jaeger-grpc
+          containerPort: 14250
+          protocol: TCP
+        - name: jaeger-thrift
+          containerPort: 14268
+          protocol: TCP
+        - name: zipkin
+          containerPort: 9411
+          protocol: TCP
+        - name: metrics
+          containerPort: 14269
+          protocol: TCP
+        
+        env:
+        - name: SPAN_STORAGE_TYPE
+          value: "elasticsearch"
+        - name: ES_SERVER_URLS
+          value: "https://elasticsearch:9200"
+        - name: ES_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: jaeger-es-credentials
+              key: username
+        - name: ES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: jaeger-es-credentials
+              key: password
+        - name: ES_USE_VND_CODEC
+          value: "false"
+        - name: COLLECTOR_PORT
+          value: "14250"
+        - name: COLLECTOR_HTTP_PORT
+          value: "14268"
+        - name: COLLECTOR_ZIPKIN_PORT
+          value: "9411"
+        - name: METRICS_BACKEND
+          value: "prometheus"
+        - name: SAMPLING_CONFIG_TYPE
+          value: "remote"
+        - name: SAMPLING_ENDPOINT
+          value: "http://jaeger-query:16686/api/v1/samplers"
+        
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 14269
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+        
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 14269
+          initialDelaySeconds: 10
+          periodSeconds: 5
+        
+        resources:
+          requests:
+            cpu: 500m
+            memory: 512Mi
+          limits:
+            cpu: 1000m
+            memory: 1Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger-collector
+  namespace: jaeger
+  labels:
+    app: jaeger
+spec:
+  type: ClusterIP
+  ports:
+  - name: jaeger-grpc
+    port: 14250
+    targetPort: 14250
+    protocol: TCP
+  - name: jaeger-thrift
+    port: 14268
+    targetPort: 14268
+    protocol: TCP
+  - name: zipkin
+    port: 9411
+    targetPort: 9411
+    protocol: TCP
+  - name: metrics
+    port: 14269
+    targetPort: 14269
+  selector:
+    app: jaeger
+    component: collector
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger-query
+  namespace: jaeger
+  labels:
+    app: jaeger
+    component: query
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: jaeger
+      component: query
+  template:
+    metadata:
+      labels:
+        app: jaeger
+        component: query
+    spec:
+      containers:
+      - name: jaeger-query
+        image: jaegertracing/jaeger-query:1.50
+        imagePullPolicy: IfNotPresent
+        
+        ports:
+        - name: query
+          containerPort: 16686
+          protocol: TCP
+        - name: metrics
+          containerPort: 16687
+          protocol: TCP
+        
+        env:
+        - name: SPAN_STORAGE_TYPE
+          value: "elasticsearch"
+        - name: ES_SERVER_URLS
+          value: "https://elasticsearch:9200"
+        - name: ES_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: jaeger-es-credentials
+              key: username
+        - name: ES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: jaeger-es-credentials
+              key: password
+        - name: QUERY_BASE_PATH
+          value: "/"
+        
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 16686
+          initialDelaySeconds: 20
+          periodSeconds: 10
+        
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 16686
+          initialDelaySeconds: 10
+          periodSeconds: 5
+        
+        resources:
+          requests:
+            cpu: 200m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger-query
+  namespace: jaeger
+spec:
+  type: LoadBalancer
+  ports:
+  - name: query
+    port: 16686
+    targetPort: 16686
+  - name: metrics
+    port: 16687
+    targetPort: 16687
+  selector:
+    app: jaeger
+    component: query
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger-agent
+  namespace: viralvine
+  labels:
+    app: jaeger-agent
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: jaeger-agent
+  template:
+    metadata:
+      labels:
+        app: jaeger-agent
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      
+      containers:
+      - name: jaeger-agent
+        image: jaegertracing/jaeger-agent:1.50
+        imagePullPolicy: IfNotPresent
+        
+        ports:
+        - name: zipkin-compact
+          containerPort: 5775
+          protocol: UDP
+        - name: zipkin-thrift
+          containerPort: 6831
+          protocol: UDP
+        - name: jaeger-grpc
+          containerPort: 6832
+          protocol: UDP
+        - name: serve-configs
+          containerPort: 5778
+          protocol: TCP
+        
+        env:
+        - name: COLLECTOR_HOST_PORT
+          value: "jaeger-collector.jaeger:14250"
+        - name: REPORTER_TAG_AS_TAG
+          value: "true"
+        
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 5778
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger-agent
+  namespace: viralvine
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    app: jaeger-agent
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: jaeger-es-credentials
+  namespace: jaeger
+type: Opaque
+stringData:
+  username: elastic
+  password: changeme
+
+---
+# Istio configuration to enable tracing
+apiVersion: telemetry.istio.io/v1alpha1
+kind: Telemetry
+metadata:
+  name: jaeger-sampling
+  namespace: viralvine
+spec:
+  tracing:
+  - providers:
+    - name: jaeger
+    randomSamplingPercentage: 10
+    useRequestIdForTraceSampling: true
+    tags:
+      environment: production
+      cluster: us-east-1
+      zone: az1
+    tagLength: 256
+    
+    customTags:
+      literal:
+        my_key:
+          value: my_value
+      header:
+        user_id:
+          name: x-user-id
+      environment:
+        deployment:
+          name: DEPLOYMENT_ENV
+
+---
+# Jaeger sampling strategy service
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger-sampling-service
+  namespace: jaeger
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: jaeger-sampling
+  template:
+    metadata:
+      labels:
+        app: jaeger-sampling
+    spec:
+      containers:
+      - name: sampling
+        image: jaegertracing/jaeger-opentelemetry-collector:latest
+        
+        ports:
+        - containerPort: 14250
+        
+        env:
+        - name: EXPOSED_HEADERS
+          value: "x-trace-id"
+        
+        volumeMounts:
+        - name: config
+          mountPath: /etc/jaeger
+      
+      volumes:
+      - name: config
+        configMap:
+          name: jaeger-config
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jaeger
+  namespace: jaeger
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jaeger
+rules:
+- apiGroups: [""]
+  resources: ["pods", "nodes"]
+  verbs: ["get", "list"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jaeger
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jaeger
+subjects:
+- kind: ServiceAccount
+  name: jaeger
+  namespace: jaeger

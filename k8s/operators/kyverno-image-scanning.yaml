@@ -1,0 +1,319 @@
+---
+# Kyverno ClusterPolicy for Image Vulnerability Scanning
+# Uses Trivy scanner to detect vulnerabilities before deployment
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: scan-images-with-trivy
+spec:
+  validationFailureAction: audit
+  validationFailureActionOverrides:
+    - action: enforce
+      ruleIndex: 0
+      namespaceSelector:
+        matchLabels:
+          environment: prod
+  background: true
+  webhookTimeoutSeconds: 30
+  failurePolicy: fail
+  rules:
+    - name: scan-image-with-trivy
+      match:
+        resources:
+          kinds:
+            - Pod
+          selector:
+            matchLabels:
+              app: viralvine
+      verifyImages:
+        - imageReferences:
+            - "gcr.io/viralvine/*"
+            - "docker.io/viralvine/*"
+            - "quay.io/viralvine/*"
+          attestations:
+            - count: 1
+              conditions:
+                - all:
+                    - key: "{{ scanReport.criticalCount }}"
+                      operator: LessThanOrEquals
+                      value: 0
+                    - key: "{{ scanReport.highCount }}"
+                      operator: LessThanOrEquals
+                      value: 3
+                    - key: "{{ scanReport.mediumCount }}"
+                      operator: LessThanOrEquals
+                      value: 10
+
+---
+# Kyverno Policy for Image Scan Validation
+# Ensures images are scanned before running in cluster
+apiVersion: kyverno.io/1
+kind: ClusterPolicy
+metadata:
+  name: require-scanned-images
+spec:
+  validationFailureAction: audit
+  background: true
+  rules:
+    - name: check-scanned-image
+      match:
+        resources:
+          kinds:
+            - Pod
+        selector:
+          matchLabels:
+            scan-status: required
+      validate:
+        message: "Image must include scan attestation"
+        pattern:
+          spec:
+            containers:
+              - image: "*/viralvine*"
+                env:
+                  - name: IMAGE_SCAN_TIMESTAMP
+                    value: "?*"
+                  - name: IMAGE_SCAN_STATUS
+                    value: "clean"
+                  - name: CRITICAL_VULNS
+                    value: "0"
+                  - name: HIGH_VULNS
+                    value: "<=3"
+
+---
+# ClusterPolicy to enforce image pull policy
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: enforce-image-pull-always
+spec:
+  validationFailureAction: enforce
+  background: true
+  rules:
+    - name: require-pull-always
+      match:
+        resources:
+          kinds:
+            - Pod
+        namespaceSelector:
+          matchLabels:
+            environment: prod
+      mutate:
+        patchStrategicMerge:
+          spec:
+            containers:
+              - (image): "*"
+                imagePullPolicy: Always
+
+---
+# ClusterPolicy for image signature verification
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: verify-image-signatures
+spec:
+  validationFailureAction: audit
+  background: false
+  webhookTimeoutSeconds: 30
+  rules:
+    - name: verify-viralvine-images
+      match:
+        resources:
+          kinds:
+            - Pod
+      verifyImages:
+        - imageReferences:
+            - "gcr.io/viralvine/*"
+          attestors:
+            - name: check-signer-public-key
+              entries:
+                - keys:
+                    publicKeys: |
+                      -----BEGIN PUBLIC KEY-----
+                      MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...
+                      -----END PUBLIC KEY-----
+                    signatureAlgorithm: sha256
+            - name: check-cosign-signatures
+              attestationModel: cosign-image
+              entries:
+                - keySecret:
+                    name: cosign-pub
+                    namespace: kyverno
+
+---
+# ClusterPolicy to gate deployments on image scan completion
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-image-attestation
+spec:
+  validationFailureAction: enforce
+  background: false
+  webhookTimeoutSeconds: 30
+  rules:
+    - name: require-attestation
+      match:
+        resources:
+          kinds:
+            - Pod
+      verifyImages:
+        - imageReferences:
+            - "gcr.io/viralvine/*"
+            - "docker.io/viralvine/*"
+          attestations:
+            - name: scan-results
+              attestationModel: attestation
+              conditions:
+                - all:
+                    - key: "{{ attestation.scanStatus }}"
+                      operator: Equals
+                      value: "clean"
+
+---
+# ServiceAccount for Kyverno image scanner
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kyverno-image-scanner
+  namespace: kyverno
+imagePullSecrets:
+  - name: docker-credentials
+
+---
+# ClusterRole for image scanning
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kyverno-image-scanner
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+    resourceNames: ["kyverno-scan-results"]
+  - apiGroups: ["kyverno.io"]
+    resources: ["clusterpolicies", "policies"]
+    verbs: ["get", "list", "watch"]
+
+---
+# ClusterRoleBinding for image scanner
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kyverno-image-scanner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kyverno-image-scanner
+subjects:
+  - kind: ServiceAccount
+    name: kyverno-image-scanner
+    namespace: kyverno
+
+---
+# Kyverno Policy Exception for development environments
+# Allows images without scan attestation in dev/test namespaces
+apiVersion: kyverno.io/v1alpha1
+kind: PolicyException
+metadata:
+  name: dev-image-scan-exception
+  namespace: kyverno
+spec:
+  exceptions:
+    - policyName: require-scanned-images
+      ruleNames:
+        - check-scanned-image
+      namespaceSelector:
+        matchLabels:
+          environment: dev
+  conditions:
+    - key: "{{ request.object.metadata.namespace }}"
+      operator: Equals
+      value: viralvine-dev
+    - key: "{{ request.object.spec.containers[].image }}"
+      operator: Contains
+      value: "test"
+
+---
+# ConfigMap with vulnerability scan thresholds
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: image-scan-config
+  namespace: kyverno
+data:
+  prod-critical-threshold: "0"     # No critical vulnerabilities allowed in prod
+  prod-high-threshold: "3"          # Max 3 high severity vulnerabilities
+  prod-medium-threshold: "10"       # Max 10 medium severity vulnerabilities
+  staging-critical-threshold: "1"   # Max 1 critical in staging
+  staging-high-threshold: "5"
+  staging-medium-threshold: "15"
+  dev-critical-threshold: "5"       # Relaxed limits for dev
+  dev-high-threshold: "20"
+  dev-medium-threshold: "50"
+  scan-timeout-seconds: "300"
+  retry-count: "3"
+  registry-cache-ttl: "3600"
+  signature-required: "true"
+
+---
+# ClusterPolicy for image registry validation
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: restrict-image-registries-with-scan
+spec:
+  validationFailureAction: audit
+  background: true
+  rules:
+    - name: validate-registry-and-scan
+      match:
+        resources:
+          kinds:
+            - Pod
+        namespaceSelector:
+          matchLabels:
+            environment: prod
+      validate:
+        message: "Image must be from approved registry and include scan results"
+        pattern:
+          spec:
+            containers:
+              - image: "gcr.io/*/viralvine* | docker.io/viralvine/* | quay.io/viralvine/*"
+                env:
+                  - name: SCAN_STATUS
+                    value: "passed"
+                  - name: VULNERABILITY_COUNT
+                    value: "<=3"
+
+---
+# NetworkPolicy for Kyverno scanner communication
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-kyverno-scanning
+  namespace: kyverno
+spec:
+  podSelector:
+    matchLabels:
+      app: kyverno
+  policyTypes:
+    - Egress
+  egress:
+    # Allow communication to image registries
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 443  # HTTPS for registry access
+        - protocol: TCP
+          port: 5000 # Docker registry
+    # Allow DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53

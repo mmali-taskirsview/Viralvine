@@ -1,0 +1,264 @@
+name: Maintenance Dry Run
+
+on:
+  schedule:
+    - cron: "33 2 * * *"
+  workflow_dispatch:
+    inputs:
+      alert_threshold:
+        description: "Open issue and fail if cleanup candidates exceed this number"
+        required: false
+        default: "10000"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  refresh-token-cleanup-dry-run:
+    name: Refresh Token Cleanup Dry Run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: viralvine_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d viralvine_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/viralvine_test
+    defaults:
+      run:
+        working-directory: secure-stack/api-rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Apply schema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          for migration in migrations/*.sql; do
+            echo "Applying ${migration}"
+            psql "$DATABASE_URL" -f "$migration"
+          done
+
+      - name: Cleanup dry run
+        run: cargo run --bin cleanup_refresh_tokens -- --retention-days 30 --dry-run --json-out /tmp/cleanup-dry-run.json
+
+      - name: Upload cleanup dry-run stats
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleanup-dry-run-stats
+          path: /tmp/cleanup-dry-run.json
+          if-no-files-found: error
+
+      - name: Evaluate cleanup threshold
+        id: threshold
+        shell: bash
+        env:
+          ALERT_THRESHOLD_INPUT: ${{ github.event.inputs.alert_threshold }}
+        run: |
+          THRESHOLD="${ALERT_THRESHOLD_INPUT:-10000}"
+          CANDIDATES=$(python - <<'PY'
+import json
+with open('/tmp/cleanup-dry-run.json', 'r', encoding='utf-8') as f:
+    data = json.load(f)
+print(int(data.get('candidates', 0)))
+PY
+)
+
+          echo "threshold=$THRESHOLD" >> "$GITHUB_OUTPUT"
+          echo "candidates=$CANDIDATES" >> "$GITHUB_OUTPUT"
+
+          if [ "$CANDIDATES" -gt "$THRESHOLD" ]; then
+            echo "breached=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "breached=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create threshold breach issue
+        if: steps.threshold.outputs.breached == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const cooldownHours = 24;
+            const threshold = '${{ steps.threshold.outputs.threshold }}';
+            const candidates = '${{ steps.threshold.outputs.candidates }}';
+            const titlePrefix = '[Maintenance Alert] Refresh token cleanup candidates exceeded threshold';
+            const breachMarker = '[maintenance-breach]';
+            const title = `${titlePrefix} (${candidates} > ${threshold})`;
+            const body = [
+              `${breachMarker} Cleanup candidates exceeded threshold.`,
+              '',
+              'Automated maintenance dry-run detected unusually high refresh token cleanup candidates.',
+              '',
+              `- Candidates: ${candidates}`,
+              `- Threshold: ${threshold}`,
+              `- Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '',
+              'Please investigate refresh-token churn, retention policy, and auth traffic patterns.',
+            ].join('\n');
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'maintenance,security-alert',
+              per_page: 100,
+            });
+
+            const now = Date.now();
+            const cooldownMs = cooldownHours * 60 * 60 * 1000;
+            const sameAlertIssues = existing.data.filter(issue => issue.title.startsWith(titlePrefix));
+            const newestFirst = [...sameAlertIssues].sort(
+              (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
+            );
+
+            // If a recent issue exists, avoid creating noise and update the latest one.
+            const recentIssue = newestFirst.find(issue => (now - Date.parse(issue.created_at)) < cooldownMs);
+            if (recentIssue) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: recentIssue.number,
+                body: [
+                  `${breachMarker} Threshold breach re-detected within cooldown window.`,
+                  '',
+                  `- Candidates: ${candidates}`,
+                  `- Threshold: ${threshold}`,
+                  `- Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+                ].join('\n'),
+              });
+              return;
+            }
+
+            // Otherwise create a fresh issue for a new alert cycle.
+            if (sameAlertIssues.length === 0 || !sameAlertIssues.some(issue => issue.title === title)) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['maintenance', 'security-alert'],
+              });
+              return;
+            }
+
+            // If same title exists but outside cooldown, add a comment instead of duplicating exact title.
+            const sameTitleIssue = newestFirst.find(issue => issue.title === title);
+            if (sameTitleIssue) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: sameTitleIssue.number,
+                body: [
+                  `${breachMarker} Threshold breach detected again outside cooldown window.`,
+                  '',
+                  `- Candidates: ${candidates}`,
+                  `- Threshold: ${threshold}`,
+                  `- Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+                ].join('\n'),
+              });
+            }
+
+      - name: Fail on threshold breach
+        if: steps.threshold.outputs.breached == 'true'
+        run: |
+          echo "Cleanup candidates exceeded threshold: ${{ steps.threshold.outputs.candidates }} > ${{ steps.threshold.outputs.threshold }}"
+          exit 1
+
+      - name: Record recovery and close stale alerts
+        if: steps.threshold.outputs.breached == 'false'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const threshold = '${{ steps.threshold.outputs.threshold }}';
+            const candidates = '${{ steps.threshold.outputs.candidates }}';
+            const titlePrefix = '[Maintenance Alert] Refresh token cleanup candidates exceeded threshold';
+            const breachMarker = '[maintenance-breach]';
+            const recoveryMarker = '[maintenance-recovery]';
+            const requiredRecoverySignals = 2;
+
+            const issues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'maintenance,security-alert',
+              per_page: 100,
+            });
+
+            const alertIssues = issues.data.filter(issue => issue.title.startsWith(titlePrefix));
+            for (const issue of alertIssues) {
+              const comments = await github.rest.issues.listComments({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                per_page: 100,
+              });
+
+              const eventBodies = [
+                typeof issue.body === 'string' ? issue.body : '',
+                ...comments.data.map(comment => (typeof comment.body === 'string' ? comment.body : '')),
+              ];
+
+              let lastBreachIndex = -1;
+              eventBodies.forEach((body, index) => {
+                if (body.includes(breachMarker)) {
+                  lastBreachIndex = index;
+                }
+              });
+
+              const priorRecoveryCount = eventBodies
+                .slice(lastBreachIndex + 1)
+                .filter(body => body.includes(recoveryMarker)).length;
+
+              const newCount = priorRecoveryCount + 1;
+              const recoveryBody = [
+                `${recoveryMarker} Cleanup candidates are below threshold.`,
+                '',
+                `- Candidates: ${candidates}`,
+                `- Threshold: ${threshold}`,
+                `- Recovery signal: ${newCount}/${requiredRecoverySignals}`,
+                `- Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              ].join('\n');
+
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                body: recoveryBody,
+              });
+
+              if (newCount >= requiredRecoverySignals) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  body: [
+                    'Closing alert after consecutive recovery signals below threshold.',
+                    '',
+                    `- Candidates: ${candidates}`,
+                    `- Threshold: ${threshold}`,
+                  ].join('\n'),
+                });
+
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  state: 'closed',
+                });
+              }
+            }

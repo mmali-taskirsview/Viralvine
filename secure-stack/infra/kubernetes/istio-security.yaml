@@ -1,0 +1,382 @@
+---
+# Istio Service Mesh Configuration for ViralVine Phase 15
+# Enhanced security, traffic management, and observability
+
+apiVersion: networking.istio.io/v1beta1
+kind: ServiceEntry
+metadata:
+  name: vault
+  namespace: viralvine
+spec:
+  hosts:
+  - vault.vault.svc.cluster.local
+  ports:
+  - number: 8200
+    name: https
+    protocol: HTTPS
+  location: MESH_INTERNAL
+  resolution: DNS
+
+---
+# Virtual Service for API routing
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: api-routing
+  namespace: viralvine
+spec:
+  hosts:
+  - api.viralvine.local
+  gateways:
+  - api-gateway
+  http:
+  # Analytics endpoint with enhanced security
+  - match:
+    - uri:
+        prefix: /api/v1/analytics
+    route:
+    - destination:
+        host: analytics-service
+        port:
+          number: 5000
+      weight: 100
+    timeout: 30s
+    retries:
+      attempts: 3
+      perTryTimeout: 10s
+    headers:
+      request:
+        add:
+          x-request-id: "generated"
+  
+  # Recommendations endpoint
+  - match:
+    - uri:
+        prefix: /api/v1/recommendations
+    route:
+    - destination:
+        host: recommendations-service
+        port:
+          number: 5001
+      weight: 100
+    timeout: 25s
+    retries:
+      attempts: 2
+      perTryTimeout: 10s
+  
+  # Content moderation endpoint
+  - match:
+    - uri:
+        prefix: /api/v1/moderation
+    route:
+    - destination:
+        host: moderation-service
+        port:
+          number: 5002
+      weight: 100
+    timeout: 60s
+  
+  # Default route
+  - route:
+    - destination:
+        host: api-gateway-fallback
+        port:
+          number: 8080
+      weight: 100
+    timeout: 15s
+
+---
+# Destination Rule for API service
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: api-destinations
+  namespace: viralvine
+spec:
+  host: "*.viralvine.svc.cluster.local"
+  traffic:
+    connectionPool:
+      http:
+        http1MaxPendingRequests: 100
+        maxRequestsPerConnection: 2
+        idleTimeout: 300s
+        h2UpgradePolicy: UPGRADE
+      tcp:
+        maxConnections: 100
+    outlierDetection:
+      consecutive5xxErrors: 5
+      interval: 30s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50
+      minRequestVolume: 10
+      splitExternalLocalOriginErrors: true
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+    trafficPolicy:
+      connectionPool:
+        http:
+          http1MaxPendingRequests: 50
+
+---
+# Gateway for internal traffic
+apiVersion: networking.istio.io/v1beta1
+kind: Gateway
+metadata:
+  name: api-gateway
+  namespace: viralvine
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+  - port:
+      number: 443
+      name: https
+      protocol: HTTPS
+    tls:
+      mode: SIMPLE
+      credentialName: api-tls-cert
+      minProtocolVersion: TLSV1_3
+    hosts:
+    - "api.viralvine.local"
+  - port:
+      number: 80
+      name: http
+      protocol: HTTP
+    hosts:
+    - "api.viralvine.local"
+
+---
+# PeerAuthentication - Mutual TLS enforcement
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: viralvine
+spec:
+  mtls:
+    mode: STRICT
+  portLevelMtls:
+    9000:
+      mode: DISABLE  # Prometheus metrics port
+
+---
+# RequestAuthentication for JWT validation
+apiVersion: security.istio.io/v1beta1
+kind: RequestAuthentication
+metadata:
+  name: jwt-auth
+  namespace: viralvine
+spec:
+  jwtRules:
+  - issuer: "https://auth.viralvine.local"
+    jwksUri: "https://auth.viralvine.local/.well-known/jwks.json"
+    audiences: "api.viralvine.local"
+    forwardOriginalToken: true
+    outputPayloadToHeader: "x-jwt-payload"
+  - issuer: "https://accounts.google.com"
+    jwksUri: "https://www.googleapis.com/oauth2/v3/certs"
+
+---
+# AuthorizationPolicy - RBAC enforcement
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: api-authz
+  namespace: viralvine
+spec:
+  selector:
+    matchLabels:
+      app: api-gateway
+  rules:
+  # Analytics endpoints - require authenticated users
+  - from:
+    - source:
+        principals: ["cluster.local/ns/viralvine/sa/api-user"]
+    to:
+    - operation:
+        methods: ["GET", "POST"]
+        paths: ["/api/v1/analytics*"]
+    when:
+    - key: request.auth.claims[iss]
+      values: ["https://auth.viralvine.local"]
+  
+  # Admin endpoints - require admin role
+  - from:
+    - source:
+        principals: ["cluster.local/ns/viralvine/sa/admin"]
+    to:
+    - operation:
+        methods: ["DELETE", "PUT"]
+        paths: ["/api/v1/admin*"]
+    when:
+    - key: request.auth.claims[role]
+      values: ["admin", "super-admin"]
+  
+  # Public endpoints - allow all
+  - from:
+    - source:
+        namespaces: ["*"]
+    to:
+    - operation:
+        paths: ["/health", "/api/v1/public*"]
+    when:
+    - key: request.headers[x-allow-public]
+      notValues: ["false"]
+  
+  # Deny all others
+  - {}
+
+---
+# NetworkPolicy - network-level isolation
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: viralvine-network-policy
+  namespace: viralvine
+spec:
+  podSelector:
+    matchLabels: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  
+  ingress:
+  # API Gateway ingress
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: istio-system
+    - podSelector:
+        matchLabels:
+          app: api-gateway
+    ports:
+    - protocol: TCP
+      port: 8080
+    - protocol: TCP
+      port: 5000
+  
+  # Inter-service communication
+  - from:
+    - podSelector: {}
+    ports:
+    - protocol: TCP
+      port: 5000
+    - protocol: TCP
+      port: 5001
+  
+  # Prometheus scraping
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: monitoring
+    - podSelector:
+        matchLabels:
+          app: prometheus
+    ports:
+    - protocol: TCP
+      port: 9000
+  
+  egress:
+  # DNS for service discovery
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: kube-system
+    ports:
+    - protocol: UDP
+      port: 53
+  
+  # Vault access
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: vault
+    - podSelector:
+        matchLabels:
+          app: vault
+    ports:
+    - protocol: TCP
+      port: 8200
+  
+  # Database access
+  - to:
+    - podSelector:
+        matchLabels:
+          app: postgres
+    ports:
+    - protocol: TCP
+      port: 5432
+  
+  # External HTTPS
+  - to:
+    - namespaceSelector: {}
+    ports:
+    - protocol: TCP
+      port: 443
+
+---
+# ProxyConfig for sidecar behavior
+apiVersion: networking.istio.io/v1beta1
+kind: ProxyConfig
+metadata:
+  name: proxy-config
+  namespace: viralvine
+spec:
+  concurrency: 2
+  environmentVariables:
+    JWT_POLICY: "third-party-jwt"
+    ISTIO_AGENT_METRICS_ENVOY_ADDR: "127.0.0.1:15000"
+  
+  # Tracing configuration
+  tracing:
+  - name: jaeger
+    sampling: 100  # 100% sampling for Phase 15
+    tags:
+      environment: production
+      service_version: v1
+      region: us
+
+---
+# ServiceEntry for external OAuth providers
+apiVersion: networking.istio.io/v1beta1
+kind: ServiceEntry
+metadata:
+  name: external-oauth
+  namespace: viralvine
+spec:
+  hosts:
+  - accounts.google.com
+  - graph.facebook.com
+  - api.twitter.com
+  location: MESH_EXTERNAL
+  ports:
+  - number: 443
+    name: https
+    protocol: HTTPS
+  resolution: DNS
+
+---
+# Telemetry for observability
+apiVersion: telemetry.istio.io/v1alpha1
+kind: Telemetry
+metadata:
+  name: viralvine-telemetry
+  namespace: viralvine
+spec:
+  metrics:
+  - providers:
+    - name: prometheus
+    dimensions:
+    - request.path
+    - request.method
+    - response.code
+    - source.namespace
+    - destination.namespace
+  
+  tracing:
+  - providers:
+    - name: jaeger
+    randomSamplingPercentage: 100
+    useRequestIdForTraceSampling: true

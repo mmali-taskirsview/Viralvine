@@ -1,0 +1,522 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: database-prometheus-rules
+  namespace: monitoring
+data:
+  database-alerts.yaml: |
+    groups:
+    - name: database
+      interval: 30s
+      rules:
+      
+      # ========================================
+      # Tier 1: Critical - Immediate Action Required
+      # ========================================
+      
+      - alert: PostgresPrimaryDown
+        expr: pg_up{instance=~"postgres-primary.*"} == 0
+        for: 1m
+        annotations:
+          severity: critical
+          summary: "PostgreSQL Primary is DOWN"
+          description: "Primary database has been unreachable for 1 minute"
+          runbook: "https://wiki.viralvine.io/db-primary-down"
+        labels:
+          severity: critical
+          team: database
+          oncall: "true"
+      
+      - alert: PostgresReplicationFailure
+        expr: pg_last_xact_replay_timestamp - pg_last_xlog_replay_timestamp > 300
+        for: 5m
+        annotations:
+          severity: critical
+          summary: "PostgreSQL Replication Lag Exceeds 5 Minutes"
+          description: "Replica lag is {{ $value }} seconds, primary is not replicating properly"
+          runbook: "https://wiki.viralvine.io/db-replication-lag"
+        labels:
+          severity: critical
+          team: database
+      
+      - alert: PostgresDiskFull
+        expr: (pg_database_size_bytes / pg_stat_statements_calls) > (0.95 * node_filesystem_size_bytes)
+        annotations:
+          severity: critical
+          summary: "PostgreSQL Disk Space Critical"
+          description: "Database filesystem is {{ $value }}% full"
+      
+      - alert: PostgresConnectionPoolExhausted
+        expr: pg_stat_activity_count > 450  # 90% of 500 limit
+        for: 2m
+        annotations:
+          severity: critical
+          summary: "Database Connection Pool Near Exhaustion"
+          description: "Active connections: {{ $value }}/500. Check for stalled queries"
+      
+      - alert: PostgresOutOfMemory
+        expr: pg_stat_memory_heap_used_bytes / pg_stat_memory_heap_total_bytes > 0.95
+        for: 2m
+        annotations:
+          severity: critical
+          summary: "PostgreSQL Memory Usage Critical"
+          description: "Memory usage {{ $value }}%, may cause OOM kill"
+      
+      # ========================================
+      # Tier 2: High Priority - Action Within 15 Minutes
+      # ========================================
+      
+      - alert: PostgresSlowQueryExecution
+        expr: pg_stat_statements_mean_time_ms > 5000
+        for: 5m
+        annotations:
+          severity: high
+          summary: "Slow Query Detected - {{ $labels.query }}"
+          description: "Query taking {{ $value }}ms average, {{ $labels.calls }} calls"
+          dashboard: "https://grafana.viralvine.io/d/postgres-queries"
+      
+      - alert: PostgresHighCacheMiss
+        expr: pg_cache_hit_ratio < 0.90
+        for: 10m
+        annotations:
+          severity: high
+          summary: "PostgreSQL Cache Hit Ratio Low"
+          description: "Cache hit ratio {{ $value }}, expected > 0.90. Consider increasing shared_buffers"
+      
+      - alert: PostgresTableBloat
+        expr: pg_table_bloat_ratio > 0.30  # 30% bloat
+        for: 15m
+        annotations:
+          severity: high
+          summary: "Table Bloat High - {{ $labels.table }}"
+          description: "Table {{ $labels.table }} is {{ $value }}% bloat. Consider VACUUM FULL"
+      
+      - alert: PostgresIndexUnused
+        expr: pg_stat_user_indexes_idx_scan == 0 
+          and pg_relation_size_bytes > 104857600  # > 100MB
+        for: 1h
+        annotations:
+          severity: high
+          summary: "Large Unused Index - {{ $labels.indexname }}"
+          description: "Index {{ $labels.indexname }} on {{ $labels.tablename }} is {{ $value | humanizePercentage }} unused"
+          action: "DROP INDEX CONCURRENTLY {{ $labels.indexname }};"
+      
+      - alert: PostgresFullTableScan
+        expr: increase(pg_stat_user_tables_seq_scan[5m]) > 100
+        annotations:
+          severity: high
+          summary: "High Full Table Scans - {{ $labels.table }}"
+          description: "{{ $value }} full table scans on {{ $labels.table }} in last 5 minutes"
+          action: "Consider adding index on frequently searched columns"
+      
+      - alert: PostgresTransactionIdWrapAround
+        expr: pg_database_xid_wrapped_count > 0 
+          or 2147483647 - pg_database_datfrozenxid < 100000000  # < 100M xids left
+        for: 1h
+        annotations:
+          severity: high
+          summary: "Critical: Transaction ID Wrap-around Risk"
+          description: "{{ $value | humanize }} XIDs until wrap-around. VACUUM FREEZE immediately"
+      
+      - alert: PostgresReplicationLag
+        expr: pg_replication_lag_seconds > 60  # > 1 minute
+        for: 5m
+        annotations:
+          severity: high
+          summary: "Replication Lag Detected"
+          description: "Replica lag {{ $value }}s, replica may be behind primary"
+      
+      # ========================================
+      # Tier 3: Medium Priority - Action Within 1 Hour
+      # ========================================
+      
+      - alert: PostgresCheckpointSpacing
+        expr: pg_checkpoint_write_time_ms / 1000 > 60  # > 60 seconds
+        for: 10m
+        annotations:
+          severity: medium
+          summary: "Checkpoint Taking Too Long"
+          description: "Last checkpoint took {{ $value }}s. Consider increasing checkpoint_timeout"
+      
+      - alert: PostgresWalFileGrowth
+        expr: increase(pg_wal_position_bytes[1h]) > 107374182400  # > 100GB/hour
+        annotations:
+          severity: medium
+          summary: "High WAL Generation"
+          description: "WAL growing {{ $value | humanize }}B/hour. Check for write-heavy workload"
+      
+      - alert: PostgresAutoVacuumTriggers
+        expr: increase(pg_stat_user_tables_autovacuum_count[5m]) > 50
+        for: 15m
+        annotations:
+          severity: medium
+          summary: "Frequent Autovacuum Triggers"
+          description: "{{ $value }} autovacuum runs in last 5 minutes. Tuning needed"
+          suggestion: "Reduce autovacuum_vacuum_scale_factor or increase autovacuum_naptime"
+      
+      - alert: PostgresIndexLockContention
+        expr: pg_stat_locks_granted > 100 
+          and pg_stat_locks_waiting > 10
+        for: 5m
+        annotations:
+          severity: medium
+          summary: "Lock Contention Detected"
+          description: "{{ $value }} locks waiting, check for long-running transactions"
+      
+      - alert: PostgresDatabaseGrowth
+        expr: rate(pg_database_size_bytes[1h]) > 10737418240  # > 10GB/hour
+        annotations:
+          severity: medium
+          summary: "Rapid Database Growth"
+          description: "Database growing {{ $value | humanize }}B/hour. Check for data explosion"
+      
+      - alert: PostgresHotTableAnalysis
+        expr: rate(pg_stat_user_tables_seq_scan[5m]) 
+          * pg_table_rows > 1000000  # > 1M scans on large table
+        annotations:
+          severity: medium
+          summary: "Hot Table Detected - {{ $labels.table }}"
+          description: "{{ $labels.table }} receiving {{ $value }} scans/min"
+          action: "Consider materialized view or caching"
+      
+      # ========================================
+      # Tier 4: Low Priority - Informational
+      # ========================================
+      
+      - alert: PostgresBackupMissing
+        expr: time() - pg_backup_timestamp > 86400  # > 24 hours ago
+        annotations:
+          severity: warning
+          summary: "Database Backup Not Recent"
+          description: "Last backup {{ $value | humanizeDuration }} ago"
+      
+      - alert: PostgresHighActivity
+        expr: pg_stat_activity_count > 100
+        annotations:
+          severity: info
+          summary: "High Database Activity"
+          description: "{{ $value }} active connections"
+      
+      - alert: PostgresQueryPlanning
+        expr: pg_stat_statements_planning_time_ms / pg_stat_statements_calls > 100
+        for: 15m
+        annotations:
+          severity: info
+          summary: "Slow Query Planning"
+          description: "Query planning taking {{ $value }}ms"
+          suggestion: "Run ANALYZE on affected tables"
+      
+      - alert: PostgresConnectionAge
+        expr: time() - pg_stat_activity_query_start_time_seconds > 3600  # > 1 hour old
+        annotations:
+          severity: warning
+          summary: "Long-Running Connection - {{ $labels.usename }}"
+          description: "Connection from {{ $labels.client_addr }} running for {{ $value | humanizeDuration }}"
+          action: "Review query: {{ $labels.query }}"
+      
+      # ========================================
+      # Health Checks
+      # ========================================
+      
+      - alert: PostgresServiceDown
+        expr: up{job="postgres"} == 0
+        for: 1m
+        annotations:
+          severity: critical
+          summary: "PostgreSQL monitoring endpoint down"
+          description: "postgres exporter metrics unavailable"
+      
+      - alert: PostgresHighLoadAverage
+        expr: node_load15 > 16  # 16 CPUs
+        for: 5m
+        annotations:
+          severity: high
+          summary: "PostgreSQL Host High Load"
+          description: "Load average: {{ $value }}"
+      
+    # ========================================
+    # Recording Rules (pre-compute expensive queries)
+    # ========================================
+    
+    - name: database_recording_rules
+      interval: 30s
+      rules:
+      
+      - record: pg:database:size:bytes
+        expr: pg_database_size_bytes
+      
+      - record: pg:database:connections:active
+        expr: count(pg_stat_activity_state) by (datname)
+      
+      - record: pg:table:rows:total
+        expr: pg_stat_user_tables_n_live_tup
+      
+      - record: pg:index:scan:rate:5m
+        expr: rate(pg_stat_user_indexes_idx_scan[5m])
+      
+      - record: pg:query:duration:avg
+        expr: pg_stat_statements_mean_time_ms / 1000
+      
+      - record: pg:cache:hit:ratio
+        expr: |
+          1 - (
+            sum(rate(pg_statio_user_blocks_read[5m])) /
+            (sum(rate(pg_statio_user_blocks_hit[5m])) + sum(rate(pg_statio_user_blocks_read[5m])))
+          )
+      
+      - record: pg:replication:lag:bytes
+        expr: pg_wal_lsn_diff(write_lsn, slot_lsn)
+      
+      - record: pg:wal:position:bytes
+        expr: pg_wal_lsn_position
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: database-grafana-dashboards
+  namespace: monitoring
+data:
+  postgres-overview.json: |
+    {
+      "dashboard": {
+        "title": "PostgreSQL Overview",
+        "panels": [
+          {
+            "title": "Primary Status",
+            "targets": [
+              {
+                "expr": "pg_up{instance=~\"postgres-primary.*\"}"
+              }
+            ]
+          },
+          {
+            "title": "Replication Lag",
+            "targets": [
+              {
+                "expr": "pg_replication_lag_seconds"
+              }
+            ]
+          },
+          {
+            "title": "Database Size",
+            "targets": [
+              {
+                "expr": "pg_database_size_bytes / 1e9"
+              }
+            ]
+          },
+          {
+            "title": "Active Connections",
+            "targets": [
+              {
+                "expr": "pg_stat_activity_count"
+              }
+            ]
+          },
+          {
+            "title": "Cache Hit Ratio",
+            "targets": [
+              {
+                "expr": "pg_cache_hit_ratio"
+              }
+            ]
+          },
+          {
+            "title": "Queries Per Second",
+            "targets": [
+              {
+                "expr": "rate(pg_stat_statements_calls[1m])"
+              }
+            ]
+          },
+          {
+            "title": "Slowest Queries",
+            "targets": [
+              {
+                "expr": "topk(10, pg_stat_statements_mean_time_ms)"
+              }
+            ]
+          },
+          {
+            "title": "Table Sizes",
+            "targets": [
+              {
+                "expr": "topk(10, pg_table_size_bytes)"
+              }
+            ]
+          },
+          {
+            "title": "Index Usage",
+            "targets": [
+              {
+                "expr": "pg_stat_user_indexes_idx_scan"
+              }
+            ]
+          },
+          {
+            "title": "Checkpoint Duration",
+            "targets": [
+              {
+                "expr": "pg_checkpoint_write_time_ms"
+              }
+            ]
+          }
+        ]
+      }
+    }
+
+  postgres-queries.json: |
+    {
+      "dashboard": {
+        "title": "PostgreSQL Query Performance",
+        "panels": [
+          {
+            "title": "Slow Queries (>1s)",
+            "targets": [
+              {
+                "expr": "pg_stat_statements_mean_time_ms / 1000 > 1"
+              }
+            ]
+          },
+          {
+            "title": "Top 10 Queries by Duration",
+            "targets": [
+              {
+                "expr": "topk(10, pg_stat_statements_mean_time_ms)"
+              }
+            ]
+          },
+          {
+            "title": "Top 10 Queries by Calls",
+            "targets": [
+              {
+                "expr": "topk(10, pg_stat_statements_calls)"
+              }
+            ]
+          },
+          {
+            "title": "Full Table Scans per Minute",
+            "targets": [
+              {
+                "expr": "rate(pg_stat_user_tables_seq_scan[1m])"
+              }
+            ]
+          },
+          {
+            "title": "Index Scan Rate",
+            "targets": [
+              {
+                "expr": "rate(pg_stat_user_indexes_idx_scan[1m])"
+              }
+            ]
+          }
+        ]
+      }
+    }
+
+  postgres-replication.json: |
+    {
+      "dashboard": {
+        "title": "PostgreSQL Replication Health",
+        "panels": [
+          {
+            "title": "Primary Status",
+            "targets": [
+              {
+                "expr": "pg_is_in_recovery == 0"
+              }
+            ]
+          },
+          {
+            "title": "Replica Count",
+            "targets": [
+              {
+                "expr": "count(pg_stat_replication_state)"
+              }
+            ]
+          },
+          {
+            "title": "Replication Lag per Replica",
+            "targets": [
+              {
+                "expr": "pg_wal_lsn_diff(write_lsn, replay_lsn) by (replica)"
+              }
+            ]
+          },
+          {
+            "title": "WAL Segments Sent",
+            "targets": [
+              {
+                "expr": "increase(pg_stat_replication_write_lsn[5m])"
+              }
+            ]
+          },
+          {
+            "title": "Sync Status",
+            "targets": [
+              {
+                "expr": "pg_stat_replication_sync_state == 'sync'"
+              }
+            ]
+          }
+        ]
+      }
+    }
+
+  postgres-storage.json: |
+    {
+      "dashboard": {
+        "title": "PostgreSQL Storage & Maintenance",
+        "panels": [
+          {
+            "title": "Database Size Trend",
+            "targets": [
+              {
+                "expr": "pg_database_size_bytes / 1e9"
+              }
+            ]
+          },
+          {
+            "title": "Table Bloat Ratio",
+            "targets": [
+              {
+                "expr": "pg_table_bloat_ratio"
+              }
+            ]
+          },
+          {
+            "title": "Index Bloat Ratio",
+            "targets": [
+              {
+                "expr": "pg_index_bloat_ratio"
+              }
+            ]
+          },
+          {
+            "title": "Autovacuum Activity",
+            "targets": [
+              {
+                "expr": "increase(pg_stat_user_tables_autovacuum_count[5m])"
+              }
+            ]
+          },
+          {
+            "title": "WAL Position",
+            "targets": [
+              {
+                "expr": "pg_wal_lsn_position"
+              }
+            ]
+          },
+          {
+            "title": "Unused Indexes",
+            "targets": [
+              {
+                "expr": "pg_stat_user_indexes_idx_scan == 0 and pg_relation_size_bytes > 1e8"
+              }
+            ]
+          }
+        ]
+      }
+    }

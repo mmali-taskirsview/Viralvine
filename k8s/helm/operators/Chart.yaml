@@ -1,0 +1,34 @@
+apiVersion: v2
+name: viralvine-operators
+description: ViralVine Operators chart for Phase 14.5.2
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+
+keywords:
+  - viralvine
+  - kubernetes
+  - operators
+  - webhooks
+  - federation
+
+maintainers:
+  - name: ViralVine Team
+    email: ops@viralvine.example.com
+
+dependencies:
+  - name: cert-manager
+    version: v1.12.0
+    repository: https://charts.jetstack.io
+    condition: cert-manager.enabled
+    
+  - name: kyverno
+    version: 3.0.0
+    repository: https://kyverno.github.io/kyverno/
+    condition: kyverno.enabled
+
+home: https://viralvine.example.com
+sources:
+  - https://github.com/viralvine/platform
+
+engine: gotpl

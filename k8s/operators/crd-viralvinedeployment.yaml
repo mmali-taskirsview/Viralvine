@@ -1,0 +1,339 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: viralvinedeployments.viralvine.io
+  namespace: viralvine
+spec:
+  group: viralvine.io
+  scope: Namespaced
+  names:
+    kind: ViralVineDeployment
+    plural: viralvinedeployments
+    shortNames:
+      - vvd
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: ViralVineDeployment defines a complete ViralVine application stack with database, cache, and monitoring
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              description: ViralVineDeploymentSpec defines the desired state of a ViralVine deployment
+              required:
+                - environment
+              properties:
+                environment:
+                  type: string
+                  enum: ["dev", "staging", "prod"]
+                  description: Deployment environment (dev, staging, or prod)
+                
+                namespace:
+                  type: string
+                  description: Kubernetes namespace for deployment (default:viralvine)
+                  default: "viralvine"
+                
+                api:
+                  type: object
+                  description: API service configuration
+                  properties:
+                    replicas:
+                      type: integer
+                      minimum: 1
+                      maximum: 10
+                      description: Number of API replicas
+                    
+                    image:
+                      type: string
+                      description: API container image (e.g., viralvine/api:v1.0.0)
+                    
+                    resources:
+                      type: object
+                      properties:
+                        cpu:
+                          type: string
+                          description: CPU request (e.g., 500m)
+                        memory:
+                          type: string
+                          description: Memory request (e.g., 512Mi)
+                    
+                    hpa:
+                      type: object
+                      properties:
+                        enabled:
+                          type: boolean
+                          default: true
+                        minReplicas:
+                          type: integer
+                          minimum: 1
+                        maxReplicas:
+                          type: integer
+                          maximum: 10
+                        cpuThreshold:
+                          type: integer
+                          minimum: 1
+                          maximum: 100
+                          description: CPU threshold percentage for scaling
+                
+                frontend:
+                  type: object
+                  description: Frontend service configuration
+                  properties:
+                    replicas:
+                      type: integer
+                      minimum: 1
+                      maximum: 5
+                      description: Number of frontend replicas
+                    
+                    image:
+                      type: string
+                      description: Frontend container image (e.g., viralvine/web:v1.0.0)
+                    
+                    resources:
+                      type: object
+                      properties:
+                        cpu:
+                          type: string
+                        memory:
+                          type: string
+                
+                database:
+                  type: object
+                  description: PostgreSQL database configuration
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                      description: Deploy PostgreSQL StatefulSet
+                    
+                    version:
+                      type: string
+                      default: "16-alpine"
+                    
+                    storage:
+                      type: string
+                      description: Storage size (e.g., 200Gi)
+                      default: "200Gi"
+                    
+                    backupEnabled:
+                      type: boolean
+                      default: true
+                    
+                    backupSchedule:
+                      type: string
+                      description: Cron schedule for backups (default 2 AM UTC daily)
+                      default: "0 2 * * *"
+                    
+                    backupRetention:
+                      type: integer
+                      description: Backup retention days
+                      default: 30
+                
+                redis:
+                  type: object
+                  description: Redis cache configuration
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                    
+                    version:
+                      type: string
+                      default: "7-alpine"
+                    
+                    storage:
+                      type: string
+                      default: "50Gi"
+                    
+                    maxmemory:
+                      type: string
+                      default: "1Gi"
+                    
+                    evictionPolicy:
+                      type: string
+                      enum: ["allkeys-lru", "volatile-lru", "noeviction"]
+                      default: "allkeys-lru"
+                
+                monitoring:
+                  type: object
+                  description: Prometheus and Alertmanager configuration
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                    
+                    prometheusVersion:
+                      type: string
+                      default: "v2.45.0"
+                    
+                    retention:
+                      type: string
+                      description: Metrics retention duration
+                      default: "30d"
+                    
+                    alertmanagerEnabled:
+                      type: boolean
+                      default: true
+                    
+                    slackWebhook:
+                      type: string
+                      description: Slack webhook URL (optional)
+                    
+                    pagerdutyKey:
+                      type: string
+                      description: PagerDuty integration key (optional)
+                
+                ingress:
+                  type: object
+                  description: Ingress and domain configuration
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                    
+                    apiDomain:
+                      type: string
+                      description: API domain (e.g., api.viralvine.app)
+                    
+                    webDomain:
+                      type: string
+                      description: Web domain (e.g., viralvine.app)
+                    
+                    adminDomain:
+                      type: string
+                      description: Admin domain (e.g., admin.viralvine.app)
+                    
+                    tlsEnabled:
+                      type: boolean
+                      default: true
+                    
+                    certManagerEnabled:
+                      type: boolean
+                      default: true
+                    
+                    letsEncryptEmail:
+                      type: string
+                      description: Email for Let's Encrypt certificate notifications
+                
+                security:
+                  type: object
+                  description: Security policies and network configuration
+                  properties:
+                    networkPoliciesEnabled:
+                      type: boolean
+                      default: true
+                    
+                    rbacEnabled:
+                      type: boolean
+                      default: true
+                    
+                    podSecurityEnabled:
+                      type: boolean
+                      default: true
+                    
+                    auditLoggingEnabled:
+                      type: boolean
+                      default: true
+                    
+                    secretsEncrypted:
+                      type: boolean
+                      default: true
+                
+                scaling:
+                  type: object
+                  description: Autoscaling and performance tuning
+                  properties:
+                    apiMinReplicas:
+                      type: integer
+                      minimum: 1
+                    
+                    apiMaxReplicas:
+                      type: integer
+                      maximum: 10
+                    
+                    frontendMinReplicas:
+                      type: integer
+                      minimum: 1
+                    
+                    frontendMaxReplicas:
+                      type: integer
+                      maximum: 5
+                    
+                    cpuScalingThreshold:
+                      type: integer
+                      minimum: 1
+                      maximum: 100
+                    
+                    memoryScalingThreshold:
+                      type: integer
+                      minimum: 1
+                      maximum: 100
+            
+            status:
+              type: object
+              description: ViralVineDeploymentStatus defines the observed state of a ViralVine deployment
+              properties:
+                phase:
+                  type: string
+                  enum: ["Pending", "Creating", "Ready", "Updating", "Failed"]
+                  description: Current deployment phase
+                
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum: ["True", "False", "Unknown"]
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                
+                observedGeneration:
+                  type: integer
+                  description: Generation most recently observed by the operator
+                
+                apiReplicas:
+                  type: integer
+                  description: Current API replicas
+                
+                frontendReplicas:
+                  type: integer
+                  description: Current frontend replicas
+                
+                lastUpdateTime:
+                  type: string
+                  format: date-time
+      additionalPrinterColumns:
+        - name: Environment
+          type: string
+          description: Deployment environment
+          jsonPath: .spec.environment
+        - name: API Replicas
+          type: integer
+          description: API service replicas
+          jsonPath: .status.apiReplicas
+        - name: Phase
+          type: string
+          description: Current phase
+          jsonPath: .status.phase
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp

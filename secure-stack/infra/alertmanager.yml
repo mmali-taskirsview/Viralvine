@@ -1,0 +1,184 @@
+# Alertmanager Configuration for ViralVine
+# Handles alert routing, grouping, and notifications
+# Last Updated: March 14, 2026
+
+global:
+  resolve_timeout: 5m
+  slack_api_url: '${SLACK_WEBHOOK_URL}'
+
+# Templates for alert messages
+templates:
+  - '/etc/alertmanager/templates/*.tmpl'
+
+# Alert routing
+route:
+  # Default receiver
+  receiver: 'default-receiver'
+  
+  # Group alerts by labels
+  group_by: ['alertname', 'cluster', 'service']
+  
+  # Wait before sending initial notification
+  group_wait: 30s
+  
+  # Wait before sending updates
+  group_interval: 5m
+  
+  # Wait before resending
+  repeat_interval: 4h
+  
+  # Nested routes for specific alert types
+  routes:
+    # Critical alerts go to on-call team immediately
+    - match:
+        severity: critical
+      receiver: 'critical-alerts'
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 1h
+
+    # Security alerts go to security team
+    - match:
+        service: security
+      receiver: 'security-alerts'
+      group_wait: 10s
+      group_interval: 5m
+
+    # Database alerts go to DBA team
+    - match:
+        service: postgresql
+      receiver: 'database-alerts'
+      group_wait: 30s
+      group_interval: 10m
+
+    # Infrastructure alerts go to DevOps team
+    - match:
+        service: infrastructure
+      receiver: 'infrastructure-alerts'
+      group_wait: 1m
+      group_interval: 10m
+
+    # Application health issues go to development team
+    - match:
+        service: viralvine-api
+      receiver: 'application-alerts'
+      group_wait: 30s
+      group_interval: 10m
+
+# Alert receivers
+receivers:
+  # Default receiver (email + slack)
+  - name: 'default-receiver'
+    slack_configs:
+      - channel: '#alerts'
+        title: '[{{ .GroupLabels.severity | toUpper }}] {{ .GroupLabels.alertname }}'
+        text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+        send_resolved: true
+    email_configs:
+      - to: 'ops-team@example.com'
+        from: 'alertmanager@example.com'
+        smarthost: 'smtp.example.com:587'
+        auth_username: '${SMTP_USER}'
+        auth_password: '${SMTP_PASSWORD}'
+        headers:
+          Subject: 'Alertmanager Alert'
+
+  # Critical alerts
+  - name: 'critical-alerts'
+    slack_configs:
+      - channel: '#critical-alerts'
+        title: ':rotating_light: [CRITICAL] {{ .GroupLabels.alertname }}'
+        text: |
+          {{ range .Alerts }}
+          *Description:* {{ .Annotations.description }}
+          *Runbook:* {{ .Annotations.runbook_url }}
+          {{ end }}
+        send_resolved: true
+    pagerduty_configs:
+      - service_key: '${PAGERDUTY_SERVICE_KEY}'
+        description: '{{ .GroupLabels.alertname }}'
+        details:
+          severity: '{{ .GroupLabels.severity }}'
+          service: '{{ .GroupLabels.service }}'
+    email_configs:
+      - to: 'on-call@example.com'
+        from: 'alertmanager@example.com'
+        smarthost: 'smtp.example.com:587'
+        auth_username: '${SMTP_USER}'
+        auth_password: '${SMTP_PASSWORD}'
+
+  # Security alerts
+  - name: 'security-alerts'
+    slack_configs:
+      - channel: '#security-alerts'
+        title: ':shield: [SECURITY] {{ .GroupLabels.alertname }}'
+        text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+        send_resolved: true
+    email_configs:
+      - to: 'security@example.com'
+        from: 'alertmanager@example.com'
+        smarthost: 'smtp.example.com:587'
+        auth_username: '${SMTP_USER}'
+        auth_password: '${SMTP_PASSWORD}'
+
+  # Database alerts
+  - name: 'database-alerts'
+    slack_configs:
+      - channel: '#database-alerts'
+        title: '[DB] {{ .GroupLabels.alertname }}'
+        text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+        send_resolved: true
+    email_configs:
+      - to: 'dba@example.com'
+        from: 'alertmanager@example.com'
+        smarthost: 'smtp.example.com:587'
+        auth_username: '${SMTP_USER}'
+        auth_password: '${SMTP_PASSWORD}'
+
+  # Infrastructure alerts
+  - name: 'infrastructure-alerts'
+    slack_configs:
+      - channel: '#devops'
+        title: '[INFRA] {{ .GroupLabels.alertname }}'
+        text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+        send_resolved: true
+
+  # Application alerts
+  - name: 'application-alerts'
+    slack_configs:
+      - channel: '#api-alerts'
+        title: '[APP] {{ .GroupLabels.alertname }}'
+        text: '{{ range .Alerts }}{{ .Annotations.description }}{{ end }}'
+        send_resolved: true
+
+# Inhibition rules (suppress alerts when other alerts are firing)
+inhibit_rules:
+  # Suppress warning alerts if critical is firing
+  - source_match:
+      severity: 'critical'
+    target_match:
+      severity: 'warning'
+    equal: ['alertname', 'service']
+
+  # Suppress instance down alerts if cluster is down
+  - source_match:
+      alertname: 'AllReplicasDown'
+    target_match:
+      alertname: 'InstanceDown'
+    equal: ['service']
+
+  # Suppress high latency if error rate is very high
+  - source_match:
+      alertname: 'HighErrorRate'
+      severity: 'critical'
+    target_match:
+      alertname: 'HighLatency'
+    equal: ['service']
+
+  # Don't alert on replication lag if primary is down
+  - source_match:
+      alertname: 'InstanceDown'
+      service: 'postgresql'
+    target_match:
+      alertname: 'HighReplicationLag'
+    equal: ['service']

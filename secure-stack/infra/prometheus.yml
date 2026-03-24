@@ -1,0 +1,119 @@
+# Prometheus Configuration for ViralVine
+# Enables metrics collection and alerting
+# Last Updated: March 14, 2026
+
+global:
+  # How often to scrape targets by default
+  scrape_interval: 15s
+  
+  # How long until a scrape request times out
+  scrape_timeout: 10s
+  
+  # How often to evaluate alert rules
+  evaluation_interval: 15s
+
+# The labels to add to any time series or alerts when communicating with external systems
+external_labels:
+  monitor: 'viralvine-production'
+  environment: 'production'
+
+# Alertmanager configuration
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - localhost:9093
+
+# Load rules once and periodically evaluate them
+rule_files:
+  - '/etc/prometheus/alert_rules.yml'
+
+# Scrape configurations
+scrape_configs:
+  # Prometheus self-monitoring
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+
+  # ViralVine API metrics
+  - job_name: 'viralvine-api'
+    metrics_path: '/metrics'
+    scrape_interval: 10s
+    scrape_timeout: 5s
+    static_configs:
+      - targets: ['localhost:8080']
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: 'api-prod-1'
+      - source_labels: []
+        target_label: service
+        replacement: 'viralvine-api'
+      - source_labels: []
+        target_label: environment
+        replacement: 'production'
+    # Retry logic
+    scrape_interval: 15s
+    scrape_timeout: 10s
+
+  # PostgreSQL exporter
+  - job_name: 'postgresql'
+    static_configs:
+      - targets: ['localhost:9187']
+    metric_relabel_configs:
+      # Only keep important metrics
+      - source_labels: [__name__]
+        regex: 'pg_.*|postgres_.*'
+        action: keep
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: 'postgres-prod-1'
+      - source_labels: []
+        target_label: service
+        replacement: 'postgresql'
+
+  # Node exporter (system metrics)
+  - job_name: 'node'
+    static_configs:
+      - targets: ['localhost:9100']
+    metric_relabel_configs:
+      - source_labels: [__name__]
+        regex: 'node_.*'
+        action: keep
+    scrape_interval: 30s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+
+  # Redis exporter (if using Redis)
+  - job_name: 'redis'
+    static_configs:
+      - targets: ['localhost:9121']
+    scrape_interval: 15s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+        replacement: 'redis-prod-1'
+
+  # Docker stats (if running in containers)
+  - job_name: 'docker'
+    static_configs:
+      - targets: ['localhost:9323']
+    scrape_interval: 15s
+
+# Remote storage configuration (optional)
+# For long-term retention, use remote storage
+# remote_write:
+#   - url: "http://localhost:9009/api/v1/push"
+#     queue_config:
+#       capacity: 10000
+#       max_shards: 200
+#       min_shards: 1
+#       max_samples_per_send: 500
+#       batch_send_wait: 5s
+#       min_backoff: 30ms
+#       max_backoff: 100ms

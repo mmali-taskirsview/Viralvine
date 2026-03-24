@@ -1,0 +1,447 @@
+---
+# Backup Namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: viralvine-backups
+
+---
+# PersistentVolumeClaim for backups
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backup-storage-pvc
+  namespace: viralvine-backups
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: fast-ssd
+  resources:
+    requests:
+      storage: 500Gi
+
+---
+# ConfigMap for backup scripts
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup-scripts
+  namespace: viralvine-backups
+data:
+  backup-database.sh: |
+    #!/bin/bash
+    set -e
+    
+    BACKUP_DIR="/backups"
+    TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+    BACKUP_FILE="${BACKUP_DIR}/viralvine_${TIMESTAMP}.sql.gz"
+    
+    echo "Starting PostgreSQL backup..."
+    
+    # Full backup with compression
+    pg_dump \
+      -h ${DB_HOST} \
+      -U ${DB_USER} \
+      -d ${DB_NAME} \
+      --verbose \
+      --format=directory \
+      --file=/tmp/viralvine_${TIMESTAMP} \
+      --compression=9 \
+      --jobs=4
+    
+    # Upload to S3 if configured
+    if [ -n "${S3_BUCKET}" ]; then
+      echo "Uploading to S3..."
+      aws s3 cp \
+        /tmp/viralvine_${TIMESTAMP} \
+        s3://${S3_BUCKET}/backups/postgresql/ \
+        --recursive \
+        --region ${AWS_REGION}
+    fi
+    
+    # Keep only last 30 days of backups
+    find ${BACKUP_DIR} -name "viralvine_*.sql.gz" -mtime +30 -delete
+    
+    echo "Backup completed: ${BACKUP_FILE}"
+
+  restore-database.sh: |
+    #!/bin/bash
+    set -e
+    
+    BACKUP_FILE=$1
+    
+    if [ -z "${BACKUP_FILE}" ]; then
+      echo "Usage: $0 <backup-file>"
+      exit 1
+    fi
+    
+    echo "Restoring PostgreSQL from ${BACKUP_FILE}..."
+    
+    # Decompress if needed
+    if [[ ${BACKUP_FILE} == *.gz ]]; then
+      gunzip -c ${BACKUP_FILE} | pg_restore \
+        -h ${DB_HOST} \
+        -U ${DB_USER} \
+        -d ${DB_NAME} \
+        --verbose \
+        --clean \
+        --if-exists
+    else
+      pg_restore \
+        -h ${DB_HOST} \
+        -U ${DB_USER} \
+        -d ${DB_NAME} \
+        --verbose \
+        --clean \
+        --if-exists \
+        ${BACKUP_FILE}
+    fi
+    
+    echo "Restore completed"
+
+  optimize-database.sql: |
+    -- Analyze all tables for query planner
+    ANALYZE;
+    
+    -- Reindex all indexes
+    REINDEX DATABASE viralvine;
+    
+    -- Vacuum full with analysis
+    VACUUM FULL ANALYZE;
+    
+    -- Update table statistics
+    SELECT schemaname, tablename, 
+      pg_size_pretty(pg_total_relation_size(schemaname||'.'||tablename)) as size
+    FROM pg_tables
+    WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+    ORDER BY pg_total_relation_size(schemaname||'.'||tablename) DESC;
+
+---
+# CronJob for daily backups
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: daily-backup
+  namespace: viralvine-backups
+spec:
+  # Daily at 2 AM UTC
+  schedule: "0 2 * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: backup-sa
+          restartPolicy: OnFailure
+          containers:
+          - name: backup
+            image: postgres:16-alpine
+            env:
+            - name: DB_HOST
+              value: postgres-primary.viralvine.svc.cluster.local
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DB_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DB_PASSWORD
+            - name: DB_NAME
+              value: viralvine
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DB_PASSWORD
+            - name: S3_BUCKET
+              value: "viralvine-backups"
+            - name: AWS_REGION
+              value: "us-east-1"
+            command:
+            - /bin/sh
+            - -c
+            - |
+              BACKUP_DIR="/backups"
+              TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+              
+              echo "Starting backup at ${TIMESTAMP}"
+              
+              pg_dump \
+                -h ${DB_HOST} \
+                -U ${DB_USER} \
+                -d ${DB_NAME} \
+                --verbose \
+                --format=custom \
+                --compress=9 \
+                --file=${BACKUP_DIR}/viralvine_${TIMESTAMP}.dump
+              
+              echo "Backup completed: ${BACKUP_DIR}/viralvine_${TIMESTAMP}.dump"
+              
+              # Cleanup old backups (keep 30 days)
+              find ${BACKUP_DIR} -name "viralvine_*.dump" -mtime +30 -delete
+            
+            resources:
+              requests:
+                cpu: 500m
+                memory: 1Gi
+              limits:
+                cpu: 1000m
+                memory: 2Gi
+            
+            volumeMounts:
+            - name: backup-storage
+              mountPath: /backups
+          
+          volumes:
+          - name: backup-storage
+            persistentVolumeClaim:
+              claimName: backup-storage-pvc
+
+---
+# CronJob for weekly maintenance
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: database-maintenance
+  namespace: viralvine-backups
+spec:
+  # Weekly on Sunday at 3 AM UTC
+  schedule: "0 3 * * 0"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+          - name: maintenance
+            image: postgres:16-alpine
+            env:
+            - name: DB_HOST
+              value: postgres-primary.viralvine.svc.cluster.local
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DB_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DB_PASSWORD
+            - name: DB_NAME
+              value: viralvine
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: viralvine-secrets
+                  key: DB_PASSWORD
+            command:
+            - psql
+            - -h
+            - postgres-primary.viralvine.svc.cluster.local
+            - -U
+            - viralvine
+            - -d
+            - viralvine
+            - -c
+            - |
+              -- Run maintenance tasks
+              ANALYZE;
+              REINDEX DATABASE viralvine;
+              VACUUM ANALYZE;
+              
+              -- Log table sizes
+              SELECT 
+                schemaname, 
+                tablename, 
+                pg_size_pretty(pg_total_relation_size(schemaname||'.'||tablename)) as size
+              FROM pg_tables
+              WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+              ORDER BY pg_total_relation_size(schemaname||'.'||tablename) DESC;
+            
+            resources:
+              requests:
+                cpu: 500m
+                memory: 1Gi
+              limits:
+                cpu: 2000m
+                memory: 4Gi
+
+---
+# ServiceAccount for backup jobs
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: backup-sa
+  namespace: viralvine-backups
+
+---
+# Role for backup operations
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: backup-role
+  namespace: viralvine
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["viralvine-secrets"]
+  verbs: ["get"]
+
+---
+# RoleBinding for backup operations
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: backup-role-binding
+  namespace: viralvine
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: backup-role
+subjects:
+- kind: ServiceAccount
+  name: backup-sa
+  namespace: viralvine-backups
+
+---
+# Job for manual backup verification
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: backup-verification
+  namespace: viralvine-backups
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: verify
+        image: postgres:16-alpine
+        env:
+        - name: DB_HOST
+          value: postgres-primary.viralvine.svc.cluster.local
+        - name: DB_USER
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_USER
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_PASSWORD
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_PASSWORD
+        command:
+        - psql
+        - -h
+        - $(DB_HOST)
+        - -U
+        - $(DB_USER)
+        - -d
+        - viralvine
+        - -c
+        - |
+          -- Verify database integrity
+          SELECT datname, pg_database.datistemplate, 
+            pg_size_pretty(pg_database_size(datname)) as size
+          FROM pg_database
+          WHERE datname = 'viralvine';
+          
+          -- Check table counts
+          SELECT schemaname, COUNT(*) as table_count
+          FROM pg_tables
+          WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+          GROUP BY schemaname;
+          
+          -- Report table bloat
+          WITH bloat_check AS (
+            SELECT 
+              schemaname, 
+              tablename, 
+              round(100 * pg_total_relation_size(schemaname||'.'||tablename) / 
+                NULLIF(sum(pg_total_relation_size(schemaname||'.'||tablename)) OVER (), 0), 2) as pct
+            FROM pg_tables
+          )
+          SELECT schemaname, tablename, pct
+          FROM bloat_check
+          WHERE pct > 2
+          ORDER BY pct DESC;
+        
+        resources:
+          requests:
+            cpu: 250m
+            memory: 512Mi
+          limits:
+            cpu: 500m
+            memory: 1Gi
+
+---
+# ConfigMap for database optimization queries
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: db-optimization-queries
+  namespace: viralvine-backups
+data:
+  slow-queries.sql: |
+    -- Find slow running queries
+    SELECT 
+      query,
+      calls,
+      total_time,
+      mean_time,
+      max_time
+    FROM pg_stat_statements
+    WHERE mean_time > 100  -- Queries averaging > 100ms
+    ORDER BY mean_time DESC
+    LIMIT 20;
+
+  missing-indexes.sql: |
+    -- Find potential missing indexes
+    SELECT 
+      schemaname,
+      tablename,
+      attname,
+      n_distinct,
+      correlation
+    FROM pg_stats
+    WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+      AND n_distinct > 100
+      AND correlation < 0.1
+    ORDER BY n_distinct DESC;
+
+  index-usage.sql: |
+    -- Check index usage statistics
+    SELECT 
+      schemaname,
+      tablename,
+      indexname,
+      idx_scan,
+      idx_tup_read,
+      idx_tup_fetch
+    FROM pg_stat_user_indexes
+    WHERE idx_scan = 0  -- Unused indexes
+    ORDER BY pg_relation_size(indexrelid) DESC;
+
+  connection-info.sql: |
+    -- Current database connections
+    SELECT 
+      pid,
+      usename,
+      application_name,
+      client_addr,
+      query_start,
+      state,
+      query
+    FROM pg_stat_activity
+    WHERE datname = 'viralvine'
+    ORDER BY query_start DESC;

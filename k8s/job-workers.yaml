@@ -1,0 +1,467 @@
+---
+# Background Job Queue Workers - Kubernetes Deployment
+# Handles: webhooks, emails, reports, exports, Facebook ingestion
+# Redis-backed with Bull/BullMQ
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: workers
+---
+# Job Queue Worker Deployment - Webhook Handler
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-workers-webhooks
+  namespace: workers
+  labels:
+    app: job-workers
+    queue: webhooks
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: job-workers
+      queue: webhooks
+  template:
+    metadata:
+      labels:
+        app: job-workers
+        queue: webhooks
+    spec:
+      containers:
+      - name: worker
+        image: your-registry/viralvine-backend:latest
+        command: ["node", "workers/webhook-worker.js"]
+        env:
+        - name: REDIS_URL
+          value: "redis://redis.viralvine:6379"
+        - name: QUEUE_NAME
+          value: "webhooks"
+        - name: WORKER_CONCURRENCY
+          value: "5"
+        - name: WORKER_TIMEOUT
+          value: "10000"
+        - name: NODE_ENV
+          value: "production"
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health/live
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: 3000
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 3
+---
+# Job Queue Worker Deployment - Email Handler
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-workers-emails
+  namespace: workers
+  labels:
+    app: job-workers
+    queue: emails
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: job-workers
+      queue: emails
+  template:
+    metadata:
+      labels:
+        app: job-workers
+        queue: emails
+    spec:
+      containers:
+      - name: worker
+        image: your-registry/viralvine-backend:latest
+        command: ["node", "workers/email-worker.js"]
+        env:
+        - name: REDIS_URL
+          value: "redis://redis.viralvine:6379"
+        - name: QUEUE_NAME
+          value: "emails"
+        - name: WORKER_CONCURRENCY
+          value: "10"
+        - name: WORKER_TIMEOUT
+          value: "30000"
+        - name: SENDGRID_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: email-credentials
+              key: sendgrid-api-key
+        - name: NODE_ENV
+          value: "production"
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health/live
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: 3000
+          initialDelaySeconds: 10
+          periodSeconds: 5
+---
+# Job Queue Worker Deployment - Report Generator
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-workers-reports
+  namespace: workers
+  labels:
+    app: job-workers
+    queue: reports
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: job-workers
+      queue: reports
+  template:
+    metadata:
+      labels:
+        app: job-workers
+        queue: reports
+    spec:
+      containers:
+      - name: worker
+        image: your-registry/viralvine-backend:latest
+        command: ["node", "workers/report-worker.js"]
+        env:
+        - name: REDIS_URL
+          value: "redis://redis.viralvine:6379"
+        - name: QUEUE_NAME
+          value: "reports"
+        - name: WORKER_CONCURRENCY
+          value: "2"
+        - name: WORKER_TIMEOUT
+          value: "300000"  # 5 minutes
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: database-credentials
+              key: connection-string
+        - name: NODE_ENV
+          value: "production"
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+        livenessProbe:
+          httpGet:
+            path: /health/live
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: 3000
+          initialDelaySeconds: 15
+          periodSeconds: 10
+---
+# Job Queue Worker Deployment - Data Export
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-workers-exports
+  namespace: workers
+  labels:
+    app: job-workers
+    queue: exports
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: job-workers
+      queue: exports
+  template:
+    metadata:
+      labels:
+        app: job-workers
+        queue: exports
+    spec:
+      containers:
+      - name: worker
+        image: your-registry/viralvine-backend:latest
+        command: ["node", "workers/export-worker.js"]
+        env:
+        - name: REDIS_URL
+          value: "redis://redis.viralvine:6379"
+        - name: QUEUE_NAME
+          value: "exports"
+        - name: WORKER_CONCURRENCY
+          value: "1"
+        - name: WORKER_TIMEOUT
+          value: "600000"  # 10 minutes
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: database-credentials
+              key: connection-string
+        - name: S3_BUCKET
+          value: "viralvine-exports"
+        - name: NODE_ENV
+          value: "production"
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "1000m"
+          limits:
+            memory: "2Gi"
+            cpu: "2000m"
+        livenessProbe:
+          httpGet:
+            path: /health/live
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: 3000
+          initialDelaySeconds: 20
+          periodSeconds: 10
+---
+# Job Queue Worker Deployment - Facebook Ingestion
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-workers-facebook
+  namespace: workers
+  labels:
+    app: job-workers
+    queue: facebook
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: job-workers
+      queue: facebook
+  template:
+    metadata:
+      labels:
+        app: job-workers
+        queue: facebook
+    spec:
+      containers:
+      - name: worker
+        image: your-registry/viralvine-backend:latest
+        command: ["node", "workers/facebook-worker.js"]
+        env:
+        - name: REDIS_URL
+          value: "redis://redis.viralvine:6379"
+        - name: QUEUE_NAME
+          value: "facebook_ingest"
+        - name: WORKER_CONCURRENCY
+          value: "3"
+        - name: WORKER_TIMEOUT
+          value: "120000"  # 2 minutes
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: database-credentials
+              key: connection-string
+        - name: FACEBOOK_APP_ID
+          valueFrom:
+            secretKeyRef:
+              name: facebook-credentials
+              key: app-id
+        - name: FACEBOOK_APP_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: facebook-credentials
+              key: app-secret
+        - name: NODE_ENV
+          value: "production"
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health/live
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: 3000
+          initialDelaySeconds: 10
+          periodSeconds: 5
+---
+# Job Queue Worker Deployment - Cleanup Tasks
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: job-workers-cleanup
+  namespace: workers
+  labels:
+    app: job-workers
+    queue: cleanup
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: job-workers
+      queue: cleanup
+  template:
+    metadata:
+      labels:
+        app: job-workers
+        queue: cleanup
+    spec:
+      containers:
+      - name: worker
+        image: your-registry/viralvine-backend:latest
+        command: ["node", "workers/cleanup-worker.js"]
+        env:
+        - name: REDIS_URL
+          value: "redis://redis.viralvine:6379"
+        - name: QUEUE_NAME
+          value: "cleanup"
+        - name: WORKER_CONCURRENCY
+          value: "1"
+        - name: WORKER_TIMEOUT
+          value: "1800000"  # 30 minutes
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: database-credentials
+              key: connection-string
+        - name: NODE_ENV
+          value: "production"
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health/live
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+---
+# PodDisruptionBudget - Keep at least 1 webhook worker running
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: webhook-workers-pdb
+  namespace: workers
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      queue: webhooks
+---
+# PodDisruptionBudget - Keep at least 1 email worker running
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: email-workers-pdb
+  namespace: workers
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      queue: emails
+---
+# ServiceMonitor for Prometheus (if using Prometheus Operator)
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: job-workers
+  namespace: workers
+  labels:
+    app: job-workers
+spec:
+  selector:
+    matchLabels:
+      app: job-workers
+  endpoints:
+  - port: metrics
+    interval: 30s
+    path: /metrics
+---
+# HorizontalPodAutoscaler - webhook workers
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: job-workers-webhooks-hpa
+  namespace: workers
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: job-workers-webhooks
+  minReplicas: 3
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
+---
+# HorizontalPodAutoscaler - report workers
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: job-workers-reports-hpa
+  namespace: workers
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: job-workers-reports
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 80

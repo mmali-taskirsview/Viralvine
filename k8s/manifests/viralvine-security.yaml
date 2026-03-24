@@ -1,0 +1,366 @@
+---
+# Namespace with security enforcement
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: viralvine-sec
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+
+---
+# NetworkPolicy - Default deny all ingress and egress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: viralvine
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+
+---
+# NetworkPolicy - Allow ingress from ingress controller
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress
+  namespace: viralvine
+spec:
+  podSelector:
+    matchLabels:
+      app: viralvine-api
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: ingress-nginx
+    - namespaceSelector:
+        matchLabels:
+          name: viralvine
+    ports:
+    - protocol: TCP
+      port: 3002
+    - protocol: TCP
+      port: 9090
+
+---
+# NetworkPolicy - API to Database
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-to-db
+  namespace: viralvine
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres-primary
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: viralvine-api
+    ports:
+    - protocol: TCP
+      port: 5432
+
+---
+# NetworkPolicy - API to Redis
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-to-redis
+  namespace: viralvine
+spec:
+  podSelector:
+    matchLabels:
+      app: redis
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: viralvine-api
+    ports:
+    - protocol: TCP
+      port: 6379
+
+---
+# NetworkPolicy - Egress for DNS
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: viralvine
+spec:
+  podSelector: {}
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: kube-system
+    ports:
+    - protocol: UDP
+      port: 53
+  - to:
+    - podSelector: {}
+    ports:
+    - protocol: TCP
+    - protocol: UDP
+
+---
+# RBAC - Role for API pods
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: viralvine-api-role
+  namespace: viralvine
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["viralvine-secrets"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["get", "list"]
+
+---
+# RBAC - RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: viralvine-api-role-binding
+  namespace: viralvine
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: viralvine-api-role
+subjects:
+- kind: ServiceAccount
+  name: viralvine-api
+  namespace: viralvine
+
+---
+# RBAC - Role for monitoring
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: viralvine-monitoring-role
+  namespace: viralvine
+rules:
+- apiGroups: [""]
+  resources: ["pods", "endpoints"]
+  verbs: ["get", "list", "watch"]
+
+---
+# RBAC - RoleBinding for monitoring
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: viralvine-monitoring-role-binding
+  namespace: viralvine
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: viralvine-monitoring-role
+subjects:
+- kind: ServiceAccount
+  name: prometheus
+  namespace: monitoring
+
+---
+# ResourceQuota to prevent resource exhaustion
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: viralvine-quota
+  namespace: viralvine
+spec:
+  hard:
+    requests.cpu: "10"
+    requests.memory: "20Gi"
+    limits.cpu: "20"
+    limits.memory: "40Gi"
+    pods: "50"
+    services: "10"
+    persistentvolumeclaims: "5"
+  scopeSelector:
+    matchExpressions:
+    - operator: In
+      scopeName: PriorityClass
+      values: ["high", "low"]
+
+---
+# LimitRange for individual pod resources
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: viralvine-limits
+  namespace: viralvine
+spec:
+  limits:
+  - max:
+      cpu: "4"
+      memory: "8Gi"
+    min:
+      cpu: "100m"
+      memory: "128Mi"
+    type: Container
+  - max:
+      cpu: "8"
+      memory: "16Gi"
+    min:
+      cpu: "200m"
+      memory: "256Mi"
+    type: Pod
+  - default:
+      cpu: "500m"
+      memory: "512Mi"
+    defaultRequest:
+      cpu: "250m"
+      memory: "256Mi"
+    type: Container
+
+---
+# PodSecurityPolicy - Restricted
+apiVersion: policy/v1beta1
+kind: PodSecurityPolicy
+metadata:
+  name: viralvine-restricted
+  annotations:
+    seccomp.security.alpha.kubernetes.io/allowedProfileNames: 'runtime/default'
+    apparmor.security.beta.kubernetes.io/allowedProfileNames: 'runtime/default'
+    seccomp.security.alpha.kubernetes.io/defaultProfileName: 'runtime/default'
+    apparmor.security.beta.kubernetes.io/defaultProfileName: 'runtime/default'
+spec:
+  privileged: false
+  allowPrivilegeEscalation: false
+  requiredDropCapabilities:
+  - ALL
+  volumes:
+  - 'configMap'
+  - 'emptyDir'
+  - 'projected'
+  - 'secret'
+  - 'downwardAPI'
+  - 'persistentVolumeClaim'
+  hostNetwork: false
+  hostIPC: false
+  hostPID: false
+  runAsUser:
+    rule: 'MustRunAsNonRoot'
+  seLinux:
+    rule: 'MustRunAs'
+    seLinuxOptions:
+      level: "s0:c123,c456"
+  supplementalGroups:
+    rule: 'RunAsAny'
+  fsGroup:
+    rule: 'RunAsAny'
+  readOnlyRootFilesystem: false
+
+---
+# ClusterRole for PodSecurityPolicy
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: psp-restricted
+rules:
+- apiGroups: ['policy']
+  resources: ['podsecuritypolicies']
+  verbs: ['use']
+  resourceNames:
+  - viralvine-restricted
+
+---
+# ClusterRoleBinding for PodSecurityPolicy
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: psp-restricted-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: psp-restricted
+subjects:
+- kind: ServiceAccount
+  name: viralvine-api
+  namespace: viralvine
+
+---
+# Certificate Issuer for Let's Encrypt
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: admin@viralvine.app
+    privateKeySecretRef:
+      name: letsencrypt-prod-key
+    solvers:
+    - http01:
+        ingress:
+          class: nginx
+
+---
+# Secrets encryption at rest (example using etcd encryption)
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+- resources:
+  - secrets
+  providers:
+  - aescbc:
+      keys:
+      - name: key1
+        secret: REPLACE_WITH_32_BYTE_BASE64_ENCODED_KEY
+  - identity: {}
+
+---
+# Audit Policy for security logging
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+# Log pod exec into containers
+- level: RequestResponse
+  omitStages:
+  - RequestReceived
+  resources:
+  - group: ""
+    resources: ["pods/exec", "pods/portforward"]
+  namespaces: ["viralvine"]
+
+# Log secret data access
+- level: Metadata
+  resources:
+  - group: ""
+    resources: ["secrets"]
+  namespaces: ["viralvine"]
+
+# Log all requests at request response level
+- level: RequestResponse
+  omitStages:
+  - RequestReceived
+  resources:
+  - group: "rbac.authorization.k8s.io"
+    resources: ["clusterrolebindings", "clusterroles"]
+
+# Default rule
+- level: Metadata
+  omitStages:
+  - RequestReceived

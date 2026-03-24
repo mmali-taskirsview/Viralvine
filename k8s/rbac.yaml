@@ -1,0 +1,199 @@
+---
+# ServiceAccount for applications
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: viralvine-app
+  namespace: viralvine
+  labels:
+    app: viralvine
+---
+# Role for application pods
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: viralvine-app
+  namespace: viralvine
+  labels:
+    app: viralvine
+rules:
+# Read secrets
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get", "list"]
+  resourceNames: ["viralvine-secrets", "viralvine-tls"]
+# Read configmaps
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list"]
+  resourceNames: ["viralvine-config", "nginx-config"]
+# Get pod info
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+# Read services
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["get", "list"]
+---
+# RoleBinding for application pods
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: viralvine-app
+  namespace: viralvine
+  labels:
+    app: viralvine
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: viralvine-app
+subjects:
+- kind: ServiceAccount
+  name: viralvine-app
+  namespace: viralvine
+---
+# ServiceAccount for monitoring
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: viralvine-monitoring
+  namespace: viralvine
+  labels:
+    app: viralvine
+    component: monitoring
+---
+# Role for monitoring (read metrics)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: viralvine-monitoring
+  namespace: viralvine
+  labels:
+    app: viralvine
+    component: monitoring
+rules:
+# Read pods for metrics
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+# Read endpoints
+- apiGroups: [""]
+  resources: ["endpoints"]
+  verbs: ["get", "list", "watch"]
+# Read services
+- apiGroups: [""]
+  resources: ["services"]
+  verbs: ["get", "list"]
+---
+# RoleBinding for monitoring
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: viralvine-monitoring
+  namespace: viralvine
+  labels:
+    app: viralvine
+    component: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: viralvine-monitoring
+subjects:
+- kind: ServiceAccount
+  name: viralvine-monitoring
+  namespace: viralvine
+---
+# ClusterRole for reading cluster-wide metrics
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: viralvine-monitoring-cluster
+  labels:
+    app: viralvine
+    component: monitoring
+rules:
+# Read nodes
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch"]
+# Read namespace
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list"]
+# Read API resources
+- apiGroups: [""]
+  resources: ["services", "endpoints"]
+  verbs: ["get", "list", "watch"]
+---
+# ClusterRoleBinding for monitoring
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: viralvine-monitoring-cluster
+  labels:
+    app: viralvine
+    component: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: viralvine-monitoring-cluster
+subjects:
+- kind: ServiceAccount
+  name: viralvine-monitoring
+  namespace: viralvine
+---
+# ServiceAccount for admin operations
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: viralvine-admin
+  namespace: viralvine
+  labels:
+    app: viralvine
+    role: admin
+---
+# Admin role
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: viralvine-admin
+  namespace: viralvine
+  labels:
+    app: viralvine
+    role: admin
+rules:
+# Full control of viralvine resources
+- apiGroups: ["apps"]
+  resources: ["deployments", "statefulsets"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["pods", "pods/log", "pods/exec"]
+  verbs: ["get", "list", "watch", "create"]
+- apiGroups: [""]
+  resources: ["services", "endpoints"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+# Admin RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: viralvine-admin
+  namespace: viralvine
+  labels:
+    app: viralvine
+    role: admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: viralvine-admin
+subjects:
+- kind: ServiceAccount
+  name: viralvine-admin
+  namespace: viralvine

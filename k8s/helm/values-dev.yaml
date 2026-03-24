@@ -1,0 +1,190 @@
+# Development environment overrides
+# Usage: helm install viralvine ./viralvine -f values-dev.yaml
+
+global:
+  environment: development
+  domain: localhost
+
+api:
+  replicaCount: 1
+  
+  image:
+    tag: dev
+    pullPolicy: Always
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  autoscaling:
+    enabled: false
+
+  env:
+    RUST_LOG: "trace,actix_web=debug,sqlx=debug,viralvine=trace"
+    DATABASE_POOL_SIZE: "10"
+    JWT_EXPIRY_HOURS: "24"
+    MODERATION_AUTO_APPROVE_THRESHOLD: "0"
+    ANALYTICS_REFRESH_INTERVAL_SECONDS: "300"
+    ENABLE_ADMIN_FEATURES: "true"
+    REQUEST_TIMEOUT_SECONDS: "60"
+    MAX_REQUEST_BODY_SIZE_MB: "100"
+    QUERY_CACHE_TTL_SECONDS: "0"  # Disable cache in dev
+    LOG_FORMAT: "text"
+    AWS_REGION: "us-east-1"
+    CORS_ORIGINS: "http://localhost:3000,http://localhost:3002,http://127.0.0.1:*"
+
+  livenessProbe:
+    initialDelaySeconds: 60
+    periodSeconds: 30
+
+  readinessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+
+  podDisruptionBudget:
+    enabled: false
+
+  affinity: {}
+
+frontend:
+  replicaCount: 1
+
+  image:
+    tag: dev
+    pullPolicy: Always
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+  autoscaling:
+    enabled: false
+
+  ingress:
+    enabled: false  # Use port-forward for dev
+
+  podDisruptionBudget:
+    enabled: false
+
+  env:
+    NEXT_PUBLIC_API_URL: "http://localhost:3002"
+    NEXT_PUBLIC_SENTRY_ENV: "development"
+
+database:
+  replicaCount: 1
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+  persistence:
+    size: 20Gi
+    storageClass: "standard"
+
+  config:
+    sharedBuffers: "256MB"
+    effectiveCacheSize: "1GB"
+    maxConnections: "50"
+
+  backup:
+    enabled: true
+    schedule: "0 2 * * *"
+    retention: 7  # 1 week
+    s3Enabled: false
+
+  maintenance:
+    enabled: true
+    schedule: "0 3 * * 0"
+
+redis:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 250m
+      memory: 512Mi
+
+  persistence:
+    size: 10Gi
+
+  config:
+    maxmemory: "256mb"
+
+prometheus:
+  replicaCount: 1
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+  persistence:
+    size: 10Gi
+
+  config:
+    scrapeInterval: "30s"
+    evaluationInterval: "30s"
+    retentionTime: "7d"
+
+alertmanager:
+  replicaCount: 1
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+
+  config:
+    slackEnabled: false
+    pagerdutyEnabled: false
+
+security:
+  networkPolicies:
+    enabled: false  # Easier debugging in dev
+
+  resourceQuota:
+    enabled: false
+
+  limitRange:
+    enabled: false
+
+  certManager:
+    enabled: false
+
+ingress:
+  enabled: false
+  annotations: {}
+
+backup:
+  enabled: true
+  schedule: "0 2 * * *"
+  retention: 7  # 1 week
+
+observability:
+  metrics:
+    enabled: true
+    interval: 60s
+  logging:
+    level: debug
+    format: text
+  tracing:
+    enabled: true

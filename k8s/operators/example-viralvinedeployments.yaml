@@ -1,0 +1,235 @@
+---
+# Development Environment - Single replica, minimal resources, no scaling
+apiVersion: viralvine.io/v1alpha1
+kind: ViralVineDeployment
+metadata:
+  name: viralvine-dev
+  namespace: viralvine-dev
+  labels:
+    app: viralvine
+    environment: dev
+    managedBy: viralvine-operator
+spec:
+  environment: "dev"
+  namespace: "viralvine-dev"
+  
+  api:
+    replicas: 1
+    image: viralvine/api:v1.0.0-dev
+    resources:
+      cpu: "250m"
+      memory: "256Mi"
+    hpa:
+      enabled: false
+  
+  frontend:
+    replicas: 1
+    image: viralvine/web:v1.0.0-dev
+    resources:
+      cpu: "100m"
+      memory: "128Mi"
+  
+  database:
+    enabled: true
+    version: "16-alpine"
+    storage: "50Gi"
+    backupEnabled: false
+    backupSchedule: "0 3 * * *"
+    backupRetention: 7
+  
+  redis:
+    enabled: true
+    version: "7-alpine"
+    storage: "10Gi"
+    maxmemory: "512Mi"
+    evictionPolicy: "allkeys-lru"
+  
+  monitoring:
+    enabled: true
+    prometheusVersion: "v2.45.0"
+    retention: "7d"
+    alertmanagerEnabled: false
+  
+  ingress:
+    enabled: true
+    apiDomain: "api-dev.viralvine.local"
+    webDomain: "dev.viralvine.local"
+    adminDomain: "admin-dev.viralvine.local"
+    tlsEnabled: false
+    certManagerEnabled: false
+  
+  security:
+    networkPoliciesEnabled: false
+    rbacEnabled: true
+    podSecurityEnabled: true
+    auditLoggingEnabled: false
+    secretsEncrypted: false
+  
+  scaling:
+    apiMinReplicas: 1
+    apiMaxReplicas: 2
+    frontendMinReplicas: 1
+    frontendMaxReplicas: 2
+    cpuScalingThreshold: 80
+    memoryScalingThreshold: 85
+
+---
+# Staging Environment - 2 replicas, HPA enabled, moderate resources
+apiVersion: viralvine.io/v1alpha1
+kind: ViralVineDeployment
+metadata:
+  name: viralvine-staging
+  namespace: viralvine-staging
+  labels:
+    app: viralvine
+    environment: staging
+    managedBy: viralvine-operator
+spec:
+  environment: "staging"
+  namespace: "viralvine-staging"
+  
+  api:
+    replicas: 2
+    image: viralvine/api:v1.0.0-staging
+    resources:
+      cpu: "500m"
+      memory: "512Mi"
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 6
+      cpuThreshold: 70
+  
+  frontend:
+    replicas: 2
+    image: viralvine/web:v1.0.0-staging
+    resources:
+      cpu: "250m"
+      memory: "256Mi"
+  
+  database:
+    enabled: true
+    version: "16-alpine"
+    storage: "100Gi"
+    backupEnabled: true
+    backupSchedule: "0 2 * * *"
+    backupRetention: 14
+  
+  redis:
+    enabled: true
+    version: "7-alpine"
+    storage: "25Gi"
+    maxmemory: "1Gi"
+    evictionPolicy: "allkeys-lru"
+  
+  monitoring:
+    enabled: true
+    prometheusVersion: "v2.45.0"
+    retention: "14d"
+    alertmanagerEnabled: true
+    slackWebhook: "https://hooks.slack.com/services/YOUR/STAGING/WEBHOOK"
+  
+  ingress:
+    enabled: true
+    apiDomain: "api-staging.viralvine.app"
+    webDomain: "staging.viralvine.app"
+    adminDomain: "admin-staging.viralvine.app"
+    tlsEnabled: true
+    certManagerEnabled: true
+    letsEncryptEmail: "ops@viralvine.app"
+  
+  security:
+    networkPoliciesEnabled: true
+    rbacEnabled: true
+    podSecurityEnabled: true
+    auditLoggingEnabled: true
+    secretsEncrypted: true
+  
+  scaling:
+    apiMinReplicas: 2
+    apiMaxReplicas: 6
+    frontendMinReplicas: 2
+    frontendMaxReplicas: 4
+    cpuScalingThreshold: 70
+    memoryScalingThreshold: 80
+
+---
+# Production Environment - Full HA, aggressive scaling, comprehensive monitoring
+apiVersion: viralvine.io/v1alpha1
+kind: ViralVineDeployment
+metadata:
+  name: viralvine-prod
+  namespace: viralvine
+  labels:
+    app: viralvine
+    environment: prod
+    managedBy: viralvine-operator
+spec:
+  environment: "prod"
+  namespace: "viralvine"
+  
+  api:
+    replicas: 3
+    image: viralvine/api:v1.0.0
+    resources:
+      cpu: "1000m"
+      memory: "1024Mi"
+    hpa:
+      enabled: true
+      minReplicas: 3
+      maxReplicas: 10
+      cpuThreshold: 70
+  
+  frontend:
+    replicas: 3
+    image: viralvine/web:v1.0.0
+    resources:
+      cpu: "500m"
+      memory: "512Mi"
+  
+  database:
+    enabled: true
+    version: "16-alpine"
+    storage: "200Gi"
+    backupEnabled: true
+    backupSchedule: "0 2 * * *"
+    backupRetention: 30
+  
+  redis:
+    enabled: true
+    version: "7-alpine"
+    storage: "50Gi"
+    maxmemory: "2Gi"
+    evictionPolicy: "allkeys-lru"
+  
+  monitoring:
+    enabled: true
+    prometheusVersion: "v2.45.0"
+    retention: "30d"
+    alertmanagerEnabled: true
+    slackWebhook: "https://hooks.slack.com/services/YOUR/PROD/WEBHOOK"
+    pagerdutyKey: "YOUR_PAGERDUTY_KEY"
+  
+  ingress:
+    enabled: true
+    apiDomain: "api.viralvine.app"
+    webDomain: "viralvine.app"
+    adminDomain: "admin.viralvine.app"
+    tlsEnabled: true
+    certManagerEnabled: true
+    letsEncryptEmail: "ops@viralvine.app"
+  
+  security:
+    networkPoliciesEnabled: true
+    rbacEnabled: true
+    podSecurityEnabled: true
+    auditLoggingEnabled: true
+    secretsEncrypted: true
+  
+  scaling:
+    apiMinReplicas: 3
+    apiMaxReplicas: 10
+    frontendMinReplicas: 3
+    frontendMaxReplicas: 5
+    cpuScalingThreshold: 70
+    memoryScalingThreshold: 80

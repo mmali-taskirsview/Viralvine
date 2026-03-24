@@ -1,0 +1,346 @@
+---
+# ConfigMap for Grafana dashboards
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards
+  namespace: monitoring
+data:
+  viralvine-overview.json: |
+    {
+      "dashboard": {
+        "id": null,
+        "uid": "viralvine-overview",
+        "title": "ViralVine Overview",
+        "tags": ["viralvine", "production"],
+        "timezone": "utc",
+        "panels": [
+          {
+            "id": 1,
+            "title": "Request Rate",
+            "targets": [
+              {
+                "expr": "sum(rate(http_requests_total[5m])) by (job)",
+                "legendFormat": "{{ job }}"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8}
+          },
+          {
+            "id": 2,
+            "title": "Error Rate",
+            "targets": [
+              {
+                "expr": "sum(rate(http_requests_total{status=~\"5..\"}[5m])) by (job) / sum(rate(http_requests_total[5m])) by (job)",
+                "legendFormat": "{{ job }}"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8}
+          },
+          {
+            "id": 3,
+            "title": "Response Latency (p95)",
+            "targets": [
+              {
+                "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket[5m])) by (le, job))",
+                "legendFormat": "{{ job }}"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8}
+          },
+          {
+            "id": 4,
+            "title": "Pod Replicas",
+            "targets": [
+              {
+                "expr": "kube_deployment_status_replicas_available{namespace=\"viralvine\"}",
+                "legendFormat": "{{ deployment }}"
+              }
+            ],
+            "type": "stat",
+            "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8}
+          },
+          {
+            "id": 5,
+            "title": "Database Connections",
+            "targets": [
+              {
+                "expr": "pg_stat_activity_count",
+                "legendFormat": "active connections"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 0, "y": 16, "w": 24, "h": 8}
+          }
+        ],
+        "refresh": "30s",
+        "time": {
+          "from": "now-1h",
+          "to": "now"
+        },
+        "templating": {
+          "list": []
+        }
+      }
+    }
+
+  backend-dashboard.json: |
+    {
+      "dashboard": {
+        "id": null,
+        "uid": "backend-metrics",
+        "title": "Backend Service Metrics",
+        "tags": ["viralvine", "backend"],
+        "timezone": "utc",
+        "panels": [
+          {
+            "id": 1,
+            "title": "Requests Per Second",
+            "targets": [
+              {
+                "expr": "sum(rate(http_requests_total{job=\"viralvine-backend\"}[1m]))",
+                "legendFormat": "RPS"
+              }
+            ],
+            "type": "stat",
+            "gridPos": {"x": 0, "y": 0, "w": 6, "h": 8}
+          },
+          {
+            "id": 2,
+            "title": "Error Rate",
+            "targets": [
+              {
+                "expr": "sum(rate(http_requests_total{job=\"viralvine-backend\",status=~\"5..\"}[5m])) / sum(rate(http_requests_total{job=\"viralvine-backend\"}[5m]))",
+                "legendFormat": "error %"
+              }
+            ],
+            "type": "stat",
+            "gridPos": {"x": 6, "y": 0, "w": 6, "h": 8}
+          },
+          {
+            "id": 3,
+            "title": "Response Time (ms)",
+            "targets": [
+              {
+                "expr": "histogram_quantile(0.95, sum(rate(http_request_duration_seconds_bucket{job=\"viralvine-backend\"}[5m])) by (le)) * 1000",
+                "legendFormat": "p95"
+              }
+            ],
+            "type": "stat",
+            "gridPos": {"x": 12, "y": 0, "w": 6, "h": 8}
+          },
+          {
+            "id": 4,
+            "title": "Active Connections",
+            "targets": [
+              {
+                "expr": "sum(rate(http_connections_total{job=\"viralvine-backend\"}[5m]))",
+                "legendFormat": "connections"
+              }
+            ],
+            "type": "stat",
+            "gridPos": {"x": 18, "y": 0, "w": 6, "h": 8}
+          },
+          {
+            "id": 5,
+            "title": "CPU Usage",
+            "targets": [
+              {
+                "expr": "sum(rate(container_cpu_usage_seconds_total{pod=~\"backend.*\"}[5m])) by (pod)",
+                "legendFormat": "{{ pod }}"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8}
+          },
+          {
+            "id": 6,
+            "title": "Memory Usage",
+            "targets": [
+              {
+                "expr": "sum(container_memory_usage_bytes{pod=~\"backend.*\"}) by (pod) / (1024*1024)",
+                "legendFormat": "{{ pod }} MB"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8}
+          },
+          {
+            "id": 7,
+            "title": "Request by Endpoint",
+            "targets": [
+              {
+                "expr": "sum(rate(http_requests_total{job=\"viralvine-backend\"}[5m])) by (path)",
+                "legendFormat": "{{ path }}"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 0, "y": 16, "w": 24, "h": 8}
+          }
+        ],
+        "refresh": "10s",
+        "time": {
+          "from": "now-6h",
+          "to": "now"
+        }
+      }
+    }
+
+  database-dashboard.json: |
+    {
+      "dashboard": {
+        "id": null,
+        "uid": "database-metrics",
+        "title": "Database Metrics",
+        "tags": ["viralvine", "database"],
+        "timezone": "utc",
+        "panels": [
+          {
+            "id": 1,
+            "title": "Connections",
+            "targets": [
+              {
+                "expr": "pg_stat_activity_count",
+                "legendFormat": "active"
+              }
+            ],
+            "type": "stat",
+            "gridPos": {"x": 0, "y": 0, "w": 6, "h": 8}
+          },
+          {
+            "id": 2,
+            "title": "Database Size",
+            "targets": [
+              {
+                "expr": "pg_database_size_bytes{datname=\"viralvine\"} / (1024*1024*1024)",
+                "legendFormat": "GB"
+              }
+            ],
+            "type": "stat",
+            "gridPos": {"x": 6, "y": 0, "w": 6, "h": 8}
+          },
+          {
+            "id": 3,
+            "title": "Transaction Rate",
+            "targets": [
+              {
+                "expr": "rate(pg_stat_user_defined_functions_calls_total[5m])",
+                "legendFormat": "TPS"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8}
+          },
+          {
+            "id": 4,
+            "title": "Slow Queries",
+            "targets": [
+              {
+                "expr": "rate(pg_slow_queries_total[5m])",
+                "legendFormat": "slow queries/sec"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 0, "y": 8, "w": 24, "h": 8}
+          },
+          {
+            "id": 5,
+            "title": "Disk I/O",
+            "targets": [
+              {
+                "expr": "rate(pg_io_now[5m])",
+                "legendFormat": "I/O ops"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 0, "y": 16, "w": 24, "h": 8}
+          }
+        ],
+        "refresh": "30s",
+        "time": {
+          "from": "now-24h",
+          "to": "now"
+        }
+      }
+    }
+
+  kubernetes-dashboard.json: |
+    {
+      "dashboard": {
+        "id": null,
+        "uid": "kubernetes-cluster",
+        "title": "Kubernetes Cluster",
+        "tags": ["kubernetes", "viralvine"],
+        "timezone": "utc",
+        "panels": [
+          {
+            "id": 1,
+            "title": "Node Status",
+            "targets": [
+              {
+                "expr": "kube_node_status_condition{condition=\"Ready\",status=\"true\"}",
+                "legendFormat": "{{ node }}"
+              }
+            ],
+            "type": "stat",
+            "gridPos": {"x": 0, "y": 0, "w": 8, "h": 8}
+          },
+          {
+            "id": 2,
+            "title": "Pod Count",
+            "targets": [
+              {
+                "expr": "sum(kube_pod_info{namespace=\"viralvine\"}) by (pod_name)",
+                "legendFormat": "{{ pod_name }}"
+              }
+            ],
+            "type": "stat",
+            "gridPos": {"x": 8, "y": 0, "w": 8, "h": 8}
+          },
+          {
+            "id": 3,
+            "title": "CPU Usage",
+            "targets": [
+              {
+                "expr": "sum(rate(container_cpu_usage_seconds_total{namespace=\"viralvine\"}[5m])) by (pod_name)",
+                "legendFormat": "{{ pod_name }}"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 16, "y": 0, "w": 8, "h": 8}
+          },
+          {
+            "id": 4,
+            "title": "Memory Usage",
+            "targets": [
+              {
+                "expr": "sum(container_memory_usage_bytes{namespace=\"viralvine\"}) by (pod_name) / (1024*1024*1024)",
+                "legendFormat": "{{ pod_name }} GB"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 0, "y": 8, "w": 24, "h": 8}
+          },
+          {
+            "id": 5,
+            "title": "PVC Usage",
+            "targets": [
+              {
+                "expr": "kubelet_volume_stats_used_bytes{namespace=\"viralvine\"} / kubelet_volume_stats_capacity_bytes{namespace=\"viralvine\"}",
+                "legendFormat": "{{ persistentvolumeclaim }}"
+              }
+            ],
+            "type": "graph",
+            "gridPos": {"x": 0, "y": 16, "w": 24, "h": 8}
+          }
+        ],
+        "refresh": "1m",
+        "time": {
+          "from": "now-1d",
+          "to": "now"
+        }
+      }
+    }

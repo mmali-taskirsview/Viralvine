@@ -1,0 +1,82 @@
+name: Maintenance Cleanup
+
+on:
+  workflow_dispatch:
+    inputs:
+      retention_days:
+        description: "Delete revoked refresh tokens older than this many days"
+        required: true
+        default: "30"
+      max_delete:
+        description: "Safety cap: block if candidate deletes exceed this number"
+        required: true
+        default: "5000"
+      confirm:
+        description: "Type CONFIRM to execute cleanup"
+        required: true
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  refresh-token-cleanup:
+    name: Guarded Refresh Token Cleanup
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: maintenance
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: viralvine_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d viralvine_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/viralvine_test
+    defaults:
+      run:
+        working-directory: secure-stack/api-rust
+    steps:
+      - name: Validate confirmation gate
+        if: ${{ inputs.confirm != 'CONFIRM' }}
+        run: |
+          echo "Confirmation input mismatch. Set confirm=CONFIRM to execute cleanup."
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Apply schema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          for migration in migrations/*.sql; do
+            echo "Applying ${migration}"
+            psql "$DATABASE_URL" -f "$migration"
+          done
+
+      - name: Cleanup execute with guard
+        run: |
+          cargo run --bin cleanup_refresh_tokens -- \
+            --retention-days "${{ inputs.retention_days }}" \
+            --max-delete "${{ inputs.max_delete }}" \
+            --json-out /tmp/cleanup-execute.json
+
+      - name: Upload cleanup execution stats
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cleanup-execution-stats
+          path: /tmp/cleanup-execute.json
+          if-no-files-found: warn

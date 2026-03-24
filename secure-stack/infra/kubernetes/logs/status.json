@@ -1,0 +1,12 @@
+﻿{
+    "ready":  false,
+    "blockingChecks":  1,
+    "failures":  [
+                     "kubectl current-context is not set"
+                 ],
+    "warnings":  [
+
+                 ],
+    "manifestPath":  "D:\\product\\viralvine\\secure-stack\\infra\\kubernetes\\ml-pipeline-deployment.yaml",
+    "kubeConfigPath":  ""
+}
