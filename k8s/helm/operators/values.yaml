@@ -1,0 +1,335 @@
+# Default values for ViralVine Operators Helm Chart
+
+# Global configuration
+global:
+  environment: prod
+  namespace: viralvine-system
+  imagePullPolicy: IfNotPresent
+
+# Operator controller configuration
+operator:
+  enabled: true
+  name: viralvine-operator
+  namespace: viralvine-system
+  replicas: 2
+  
+  image:
+    repository: viralvine/operator-controller
+    tag: "1.0.0"
+    pullPolicy: IfNotPresent
+  
+  serviceAccount:
+    create: true
+    name: viralvine-operator
+    annotations: {}
+  
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1024Mi
+  
+  # Webhook configuration
+  webhook:
+    enabled: true
+    port: 9443
+    certManager:
+      enabled: true
+      issuer: viralvine-webhook-issuer
+      duration: 2160h    # 90 days
+      renewBefore: 720h  # 30 days
+  
+  # Pod security context
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  
+  # Health checks
+  livenessProbe:
+    httpGet:
+      path: /health/live
+      port: 8081
+    initialDelaySeconds: 15
+    periodSeconds: 20
+    timeoutSeconds: 10
+    failureThreshold: 3
+  
+  readinessProbe:
+    httpGet:
+      path: /health/ready
+      port: 8081
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  
+  # Pod anti-affinity for HA
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                    - viralvine-operator
+            topologyKey: kubernetes.io/hostname
+  
+  # Environment variables
+  env:
+    LOG_LEVEL: info
+    WEBHOOK_SERVER_PORT: "9443"
+    METRICS_PORT: "8080"
+    HEALTH_PORT: "8081"
+
+# Webhook configuration
+webhooks:
+  enabled: true
+  validatingWebhook:
+    enabled: true
+    failurePolicy: Fail
+    sideEffects: None
+    timeoutSeconds: 10
+    namespaceSelector:
+      matchExpressions:
+        - key: viralvine.io/webhook-enabled
+          operator: In
+          values: ["true"]
+  
+  mutatingWebhook:
+    enabled: true
+    failurePolicy: Ignore
+    sideEffects: None
+    timeoutSeconds: 5
+    reinvocationPolicy: IfNeeded
+
+# Kyverno image scanning policies
+kyverno:
+  enabled: true
+  namespace: kyverno
+  
+  policies:
+    - name: scan-images-with-trivy
+      enabled: true
+      mode: audit  # 'audit' for dev/staging, 'enforce' for prod
+    
+    - name: require-scanned-images
+      enabled: true
+      mode: audit
+    
+    - name: enforce-image-pull-always
+      enabled: true
+      mode: enforce
+    
+    - name: verify-image-signatures
+      enabled: true
+      mode: audit
+    
+    - name: require-image-attestation
+      enabled: true
+      mode: enforce
+    
+    - name: require-approved-registries
+      enabled: true
+      mode: enforce
+    
+    - name: restrict-image-registries-with-scan
+      enabled: true
+      mode: audit
+  
+  # Scanning thresholds
+  scanning:
+    thresholds:
+      prod:
+        critical: 0
+        high: 3
+        medium: 10
+      staging:
+        critical: 1
+        high: 5
+        medium: 15
+      dev:
+        critical: 5
+        high: 20
+        medium: 50
+    
+    # Registry whitelist
+    approvedRegistries:
+      - gcr.io
+      - docker.io
+      - quay.io
+      - ghcr.io/viralvine
+      - viralvine
+
+# Federation controller configuration
+federation:
+  enabled: false  # Enable for multi-cluster deployments
+  namespace: viralvine-federation
+  
+  controller:
+    name: viralvine-federation-controller
+    replicas: 2
+    
+    image:
+      repository: viralvine/federation-controller
+      tag: "1.0.0"
+      pullPolicy: IfNotPresent
+    
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: 1000m
+        memory: 1024Mi
+    
+    # Health check intervals
+    healthCheckInterval: 20s
+    heartbeatTimeout: 60s
+    syncInterval: 30s
+  
+  # Federation mode: active-passive, active-active
+  mode: active-passive
+  
+  # Cluster discovery
+  clusterDiscovery:
+    enabled: true
+    autoRegister: false
+
+# Cert-manager configuration
+cert-manager:
+  enabled: true
+  installCRDs: true
+  
+  replicas: 1
+  
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+
+# Kyverno configuration
+kyverno:
+  enabled: true
+  
+  replicaCount: 1
+  
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+
+# RBAC configuration
+rbac:
+  create: true
+  
+  # ClusterRole permissions
+  clusterRoleRules:
+    - apiGroups: [""]
+      resources: ["configmaps", "secrets"]
+      verbs: ["get", "list", "watch", "create", "update", "patch"]
+    
+    - apiGroups: ["viralvine.io"]
+      resources: ["viralvinedeployments", "viralbineclusters", "federateddeployments"]
+      verbs: ["get", "list", "watch", "create", "update", "patch"]
+    
+    - apiGroups: ["apps"]
+      resources: ["deployments", "statefulsets"]
+      verbs: ["get", "list", "watch"]
+    
+    - apiGroups: ["batch"]
+      resources: ["jobs", "cronjobs"]
+      verbs: ["get", "list", "watch"]
+    
+    - apiGroups: ["networking.k8s.io"]
+      resources: ["networkpolicies"]
+      verbs: ["get", "list", "watch", "create", "update", "patch"]
+    
+    - apiGroups: ["rbac.authorization.k8s.io"]
+      resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+      verbs: ["get", "list", "watch"]
+    
+    - apiGroups: ["policy"]
+      resources: ["podsecuritypolicies"]
+      verbs: ["get", "list", "watch"]
+    
+    - apiGroups: ["cert-manager.io"]
+      resources: ["certificates", "issuers", "clusterissuers"]
+      verbs: ["get", "list", "watch"]
+
+# Network policy configuration
+networkPolicy:
+  enabled: true
+  
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-system
+      ports:
+        - protocol: TCP
+          port: 9443
+  
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+    
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 443
+
+# Monitoring configuration
+monitoring:
+  enabled: true
+  
+  serviceMonitor:
+    enabled: true
+    interval: 30s
+    scrapeTimeout: 10s
+  
+  prometheusRule:
+    enabled: true
+    namespace: monitoring
+
+# Logging configuration
+logging:
+  level: info
+  format: json
+
+# Feature flags
+features:
+  webhookValidation: true
+  webhookMutation: true
+  imageScanning: true
+  federation: false
+  metricsCollection: true
+
+# Node affinity (if desired)
+nodeSelector: {}
+
+# Tolerations (for tainted nodes)
+tolerations: []
+
+# Priority class
+priorityClassName: ""

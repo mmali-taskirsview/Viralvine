@@ -1,0 +1,55 @@
+# Staging environment overrides
+# $ helm install -f values.yaml -f values-staging.yaml
+
+global:
+  environment: staging
+
+operator:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1024Mi
+
+federation:
+  enabled: true
+  mode: active-passive
+  controller:
+    replicas: 2
+
+kyverno:
+  policies:
+    - name: scan-images-with-trivy
+      mode: audit  # Still audit mode for staging
+    - name: verify-image-signatures
+      mode: audit
+    - name: enforce-image-pull-always
+      mode: enforce
+
+monitoring:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+    interval: 60s
+  prometheusRule:
+    enabled: true
+
+logging:
+  level: info
+
+cert-manager:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+
+kyverno:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi

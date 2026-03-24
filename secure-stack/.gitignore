@@ -1,0 +1,14 @@
+# Rust
+api-rust/target/
+api-rust/.env
+
+# Node
+web-next/node_modules/
+web-next/.next/
+web-next/.env.local
+mobile-expo/node_modules/
+mobile-expo/.env
+
+# Misc
+.DS_Store
+*.log

@@ -1,0 +1,580 @@
+name: Build & Deploy to Kubernetes
+
+on:
+  push:
+    branches:
+      - main
+      - staging
+      - develop
+  pull_request:
+    branches:
+      - main
+      - staging
+      - develop
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  test-backend:
+    runs-on: ubuntu-latest
+    name: Test Backend (Node.js)
+    
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: viralvine_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: 'secure-stack/simple-backend/package-lock.json'
+
+      - name: Install dependencies
+        working-directory: secure-stack/simple-backend
+        run: npm ci
+
+      - name: Run linter
+        working-directory: secure-stack/simple-backend
+        run: npm run lint --if-present
+        continue-on-error: true
+
+      - name: Run unit tests
+        working-directory: secure-stack/simple-backend
+        env:
+          NODE_ENV: test
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_USER: postgres
+          DB_PASSWORD: postgres
+          DB_NAME: viralvine_test
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: test-secret-key
+          REFRESH_TOKEN_SECRET: test-refresh-secret
+        run: npm test -- --coverage
+
+      - name: Upload coverage
+        if: always()
+        uses: codecov/codecov-action@v3
+        with:
+          files: ./secure-stack/simple-backend/coverage/coverage-final.json
+          flags: backend
+          fail_ci_if_error: false
+
+  test-api:
+    runs-on: ubuntu-latest
+    name: Test Rust API
+    
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: viralvine_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry
+        uses: actions/cache@v3
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo index
+        uses: actions/cache@v3
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v3
+        with:
+          path: secure-stack/api-rust/target
+          key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Run tests
+        working-directory: secure-stack/api-rust
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/viralvine_test
+          RUST_BACKTRACE: 1
+        run: cargo test --verbose
+
+      - name: Check formatting
+        working-directory: secure-stack/api-rust
+        run: cargo fmt -- --check
+        continue-on-error: true
+
+      - name: Run clippy
+        working-directory: secure-stack/api-rust
+        run: cargo clippy -- -D warnings
+        continue-on-error: true
+
+  test-frontend:
+    runs-on: ubuntu-latest
+    name: Test Frontend (Next.js)
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: 'secure-stack/web-next/package-lock.json'
+
+      - name: Install dependencies
+        working-directory: secure-stack/web-next
+        run: npm ci
+
+      - name: Run linter
+        working-directory: secure-stack/web-next
+        run: npm run lint --if-present
+        continue-on-error: true
+
+      - name: Build application
+        working-directory: secure-stack/web-next
+        run: npm run build
+
+      - name: Run tests
+        working-directory: secure-stack/web-next
+        run: npm test -- --coverage --passWithNoTests
+        continue-on-error: true
+
+  test-mobile:
+    runs-on: ubuntu-latest
+    name: Test Mobile (React Native)
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: 'secure-stack/mobile-expo/package-lock.json'
+
+      - name: Install dependencies
+        working-directory: secure-stack/mobile-expo
+        run: npm ci
+
+      - name: Install Expo CLI
+        run: npm install -g expo-cli
+
+      - name: Check syntax
+        working-directory: secure-stack/mobile-expo
+        run: expo doctor --fix-dependencies
+
+  security-check:
+    runs-on: ubuntu-latest
+    name: Security Vulnerability Scan
+    
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Upload Trivy results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v2
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: Check Node dependencies
+        run: |
+          npm install -g snyk
+          snyk test --severity-threshold=high || true
+        continue-on-error: true
+
+  build-images:
+    needs: [test-backend, test-api, test-frontend, test-mobile, security-check]
+    runs-on: ubuntu-latest
+    name: Build Docker Images
+    if: github.event_name == 'push'
+    
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      backend-tag: ${{ steps.meta-backend.outputs.tags }}
+      api-tag: ${{ steps.meta-api.outputs.tags }}
+      frontend-tag: ${{ steps.meta-frontend.outputs.tags }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v2
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Backend Image
+      - name: Extract metadata (Backend)
+        id: meta-backend
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/backend
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Backend image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./secure-stack/simple-backend
+          push: true
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Rust API Image
+      - name: Extract metadata (Rust API)
+        id: meta-api
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/api
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push API image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./secure-stack/api-rust
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          labels: ${{ steps.meta-api.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Frontend Image
+      - name: Extract metadata (Frontend)
+        id: meta-frontend
+        uses: docker/metadata-action@v4
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/frontend
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Frontend image
+        uses: docker/build-push-action@v4
+        with:
+          context: ./secure-stack/web-next
+          push: true
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-dev:
+    needs: build-images
+    runs-on: ubuntu-latest
+    name: Deploy to Development
+    if: github.ref == 'refs/heads/develop' && github.event_name == 'push'
+    environment: development
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBE_CONFIG_DEV }}" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Deploy to Dev cluster
+        run: |
+          kubectl config use-context ${{ secrets.KUBE_CONTEXT_DEV }}
+          kubectl set image deployment/backend backend=${{ needs.build-images.outputs.backend-tag }} -n viralvine --record
+          kubectl set image deployment/api api=${{ needs.build-images.outputs.api-tag }} -n viralvine --record
+          kubectl set image deployment/frontend frontend=${{ needs.build-images.outputs.frontend-tag }} -n viralvine --record
+          kubectl rollout status deployment/backend -n viralvine --timeout=5m
+          kubectl rollout status deployment/api -n viralvine --timeout=5m
+          kubectl rollout status deployment/frontend -n viralvine --timeout=5m
+
+      - name: Verify deployment
+        run: |
+          kubectl get deployments -n viralvine
+          kubectl get pods -n viralvine
+          kubectl get svc nginx-ingress-service -n viralvine
+
+      - name: Notify Slack (Success)
+        if: success()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "✅ Development deployment successful",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Development Deployment Successful* 🚀\n*Branch:* develop\n*Commit:* <${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}|${{ github.sha }}>"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Notify Slack (Failure)
+        if: failure()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "❌ Development deployment failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Development Deployment Failed* ❌\n*Branch:* develop\n*Commit:* <${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}|${{ github.sha }}>"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+  deploy-staging:
+    needs: build-images
+    runs-on: ubuntu-latest
+    name: Deploy to Staging
+    if: github.ref == 'refs/heads/staging' && github.event_name == 'push'
+    environment: staging
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBE_CONFIG_STAGING }}" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Deploy to Staging cluster
+        run: |
+          kubectl config use-context ${{ secrets.KUBE_CONTEXT_STAGING }}
+          kubectl set image deployment/backend backend=${{ needs.build-images.outputs.backend-tag }} -n viralvine --record
+          kubectl set image deployment/api api=${{ needs.build-images.outputs.api-tag }} -n viralvine --record
+          kubectl set image deployment/frontend frontend=${{ needs.build-images.outputs.frontend-tag }} -n viralvine --record
+          kubectl rollout status deployment/backend -n viralvine --timeout=5m
+          kubectl rollout status deployment/api -n viralvine --timeout=5m
+          kubectl rollout status deployment/frontend -n viralvine --timeout=5m
+
+      - name: Run smoke tests
+        run: |
+          echo "Running smoke tests against staging..."
+          # Example: curl health checks
+          curl -f https://staging.viralvine.local/health || exit 1
+          curl -f https://staging.viralvine.local/api/health || exit 1
+        continue-on-error: true
+
+      - name: Notify Slack
+        if: success()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "✅ Staging deployment successful",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Staging Deployment Successful* 🚀\n*Branch:* staging\n*Ready for QA testing*"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+  deploy-production:
+    needs: build-images
+    runs-on: ubuntu-latest
+    name: Deploy to Production
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: production
+      url: https://viralvine.com
+    
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Request approval
+        if: github.event_name == 'push'
+        run: |
+          echo "🔒 Production deployment requires manual approval"
+          echo "Check GitHub Actions for approval status"
+
+      - name: Configure kubectl
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBE_CONFIG_PROD }}" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Pre-deployment backup
+        run: |
+          kubectl config use-context ${{ secrets.KUBE_CONTEXT_PROD }}
+          echo "Creating database backup before deployment..."
+          kubectl exec -it postgres-0 -n viralvine -- \
+            pg_dump -U postgres viralvine > backup-$(date +%s).sql || true
+
+      - name: Deploy to Production cluster
+        run: |
+          kubectl config use-context ${{ secrets.KUBE_CONTEXT_PROD }}
+          
+          # Use blue-green deployment
+          echo "Starting blue-green deployment..."
+          
+          # Create green deployment with new images
+          kubectl set image deployment/backend backend=${{ needs.build-images.outputs.backend-tag }} -n viralvine --record
+          kubectl set image deployment/api api=${{ needs.build-images.outputs.api-tag }} -n viralvine --record
+          kubectl set image deployment/frontend frontend=${{ needs.build-images.outputs.frontend-tag }} -n viralvine --record
+          
+          # Wait for rollout
+          kubectl rollout status deployment/backend -n viralvine --timeout=10m
+          kubectl rollout status deployment/api -n viralvine --timeout=10m
+          kubectl rollout status deployment/frontend -n viralvine --timeout=10m
+
+      - name: Run health checks
+        run: |
+          echo "Running post-deployment health checks..."
+          kubectl get pods -n viralvine -o wide
+          kubectl get svc -n viralvine
+          
+          # Wait for LoadBalancer IP
+          LB_IP=$(kubectl get svc nginx-ingress-service -n viralvine -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          echo "LoadBalancer IP: $LB_IP"
+          
+          # Health checks
+          for i in {1..10}; do
+            if curl -f http://$LB_IP/health; then
+              echo "✅ Health check passed"
+              exit 0
+            fi
+            echo "Attempt $i/10 failed, waiting..."
+            sleep 10
+          done
+          exit 1
+
+      - name: Notify Slack (Success)
+        if: success()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "✅ Production deployment successful",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Production Deployment Successful* 🚀\n*Commit:* <${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}|${{ github.sha }}>\n*Status:* All services healthy"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Notify Slack (Failure - Rollback)
+        if: failure()
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {
+              "text": "❌ Production deployment failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Production Deployment Failed* ❌\n*Commit:* <${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}|${{ github.sha }}>\n*Action:* Review logs, may need manual rollback"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SLACK_WEBHOOK_TYPE: INCOMING_WEBHOOK
+
+      - name: Manual rollback command
+        if: failure()
+        run: |
+          echo "❌ Deployment failed. To rollback:"
+          echo "kubectl rollout undo deployment/backend -n viralvine"
+          echo "kubectl rollout undo deployment/api -n viralvine"
+          echo "kubectl rollout undo deployment/frontend -n viralvine"

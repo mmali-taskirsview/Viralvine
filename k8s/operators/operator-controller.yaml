@@ -1,0 +1,330 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: viralvine-operator
+  namespace: viralvine
+  labels:
+    app: viralvine-operator
+    version: v1alpha1
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: viralvine-operator
+  labels:
+    app: viralvine-operator
+rules:
+  # Core API resources for managing deployments
+  - apiGroups: [""]
+    resources: ["namespaces", "pods", "services", "configmaps", "secrets", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # Apps API for managing StatefulSets and Deployments
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # Batch API for managing CronJobs
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # Networking API for Ingress and NetworkPolicies
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # Policy API for PodDisruptionBudgets
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # Autoscaling API for HPA
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # RBAC API for managing roles and bindings
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # Cert-manager for managing certificates
+  - apiGroups: ["cert-manager.io"]
+    resources: ["certificates", "issuers", "clusterissuers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # Custom API for ViralVineDeployments
+  - apiGroups: ["viralvine.io"]
+    resources: ["viralvinedeployments", "viralvinedeployments/status"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # Monitoring API for ServiceMonitor
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["servicemonitors", "prometheusrules"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  
+  # Events for recording operator actions
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: viralvine-operator
+  labels:
+    app: viralvine-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: viralvine-operator
+subjects:
+  - kind: ServiceAccount
+    name: viralvine-operator
+    namespace: viralvine
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: viralvine-operator-config
+  namespace: viralvine
+  labels:
+    app: viralvine-operator
+data:
+  operator-config.yaml: |
+    # ViralVine Operator Configuration
+    reconciliationInterval: 30s
+    webhookEnabled: true
+    webhookPort: 9443
+    mettricsPort: 8080
+    
+    # Default templates
+    defaultApiImage: "viralvine/api:v1.0.0"
+    defaultFrontendImage: "viralvine/web:v1.0.0"
+    defaultPostgresImage: "postgres:16-alpine"
+    defaultRedisImage: "redis:7-alpine"
+    defaultPrometheusImage: "prom/prometheus:v2.45.0"
+    
+    # Environment-specific defaults
+    environments:
+      dev:
+        apiReplicas: 1
+        frontendReplicas: 1
+        databaseStorage: 50Gi
+        redisStorage: 10Gi
+        prometheusRetention: 7d
+        hpaEnabled: false
+      staging:
+        apiReplicas: 2
+        frontendReplicas: 2
+        databaseStorage: 100Gi
+        redisStorage: 25Gi
+        prometheusRetention: 14d
+        hpaEnabled: true
+        hpaMinReplicas: 2
+        hpaMaxReplicas: 6
+      prod:
+        apiReplicas: 3
+        frontendReplicas: 3
+        databaseStorage: 200Gi
+        redisStorage: 50Gi
+        prometheusRetention: 30d
+        hpaEnabled: true
+        hpaMinReplicas: 3
+        hpaMaxReplicas: 10
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: viralvine-operator
+  namespace: viralvine
+  labels:
+    app: viralvine-operator
+    version: v1alpha1
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: viralvine-operator
+  template:
+    metadata:
+      labels:
+        app: viralvine-operator
+        version: v1alpha1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: viralvine-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      
+      containers:
+      - name: operator
+        image: viralvine/operator:v1alpha1
+        imagePullPolicy: IfNotPresent
+        
+        env:
+        - name: OPERATOR_NAME
+          value: viralvine-operator
+        - name: OPERATOR_VERSION
+          value: v1alpha1
+        - name: WATCH_NAMESPACE
+          value: ""  # Watch all namespaces
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: LOG_LEVEL
+          value: "info"
+        - name: METRICS_PORT
+          value: "8080"
+        - name: WEBHOOK_PORT
+          value: "9443"
+        
+        ports:
+        - name: metrics
+          containerPort: 8080
+          protocol: TCP
+        - name: webhook
+          containerPort: 9443
+          protocol: TCP
+        - name: health
+          containerPort: 8081
+          protocol: TCP
+        
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: health
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: health
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 2
+        
+        resources:
+          requests:
+            cpu: 500m
+            memory: 512Mi
+          limits:
+            cpu: 1000m
+            memory: 1024Mi
+        
+        volumeMounts:
+        - name: config
+          mountPath: /etc/operator/config
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+        - name: webhook-certs
+          mountPath: /etc/operator/certs
+          readOnly: true
+        
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+      
+      volumes:
+      - name: config
+        configMap:
+          name: viralvine-operator-config
+      - name: tmp
+        emptyDir: {}
+      - name: webhook-certs
+        secret:
+          secretName: viralvine-operator-webhook-certs
+          optional: true
+      
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - viralvine-operator
+              topologyKey: kubernetes.io/hostname
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 50
+            preference:
+              matchExpressions:
+              - key: node-role.kubernetes.io/master
+                operator: DoesNotExist
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: viralvine-operator
+  namespace: viralvine
+  labels:
+    app: viralvine-operator
+spec:
+  type: ClusterIP
+  ports:
+  - name: metrics
+    port: 8080
+    targetPort: metrics
+    protocol: TCP
+  - name: webhook
+    port: 443
+    targetPort: webhook
+    protocol: TCP
+  - name: health
+    port: 8081
+    targetPort: health
+    protocol: TCP
+  selector:
+    app: viralvine-operator
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: viralvine-operator
+  namespace: viralvine
+  labels:
+    app: viralvine-operator
+    prometheus: kube-prometheus
+spec:
+  selector:
+    matchLabels:
+      app: viralvine-operator
+  endpoints:
+  - port: metrics
+    interval: 30s
+    path: /metrics

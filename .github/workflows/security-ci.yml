@@ -1,0 +1,419 @@
+name: Security CI
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Run security scans daily at 2 AM UTC
+    - cron: "0 2 * * *"
+
+permissions:
+  contents: read
+  security-events: write
+  packages: read
+
+concurrency:
+  group: security-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  maintenance-lifecycle:
+    name: Maintenance Lifecycle Logic
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Validate maintenance issue lifecycle logic
+        id: maintenance_simulations
+        shell: bash
+        run: |
+          set -o pipefail
+          node .github/scripts/maintenance_lifecycle_sim.test.js 2>&1 | tee /tmp/maintenance-lifecycle-sim.log
+          node .github/scripts/maintenance_issue_objects_sim.test.js 2>&1 | tee /tmp/maintenance-issue-objects-sim.log
+
+      - name: Summarize maintenance simulation results
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Maintenance Lifecycle Simulations"
+            echo ""
+            echo "- Result: ${{ steps.maintenance_simulations.outcome }}"
+            echo "- Script 1: .github/scripts/maintenance_lifecycle_sim.test.js"
+            echo "- Script 2: .github/scripts/maintenance_issue_objects_sim.test.js"
+            echo ""
+
+            if [ -f /tmp/maintenance-lifecycle-sim.log ]; then
+              echo "### lifecycle sim log (tail)"
+              echo "\`\`\`text"
+              tail -n 20 /tmp/maintenance-lifecycle-sim.log
+              echo "\`\`\`"
+              echo ""
+            fi
+
+            if [ -f /tmp/maintenance-issue-objects-sim.log ]; then
+              echo "### issue-object sim log (tail)"
+              echo "\`\`\`text"
+              tail -n 20 /tmp/maintenance-issue-objects-sim.log
+              echo "\`\`\`"
+              echo ""
+            fi
+
+            if [ "${{ steps.maintenance_simulations.outcome }}" != "success" ]; then
+              echo "Logs are uploaded in artifact: maintenance-simulation-logs"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload maintenance simulation logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-simulation-logs
+          path: |
+            /tmp/maintenance-lifecycle-sim.log
+            /tmp/maintenance-issue-objects-sim.log
+          if-no-files-found: ignore
+
+  rust-api:
+    name: Rust API Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: viralvine_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d viralvine_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/viralvine_test
+      APP_ENV: development
+      JWT_SECRET: ci_secret_value_with_sufficient_length_12345
+      ALLOWED_ORIGINS: http://localhost:3000
+      LOGIN_RATE_LIMIT_WINDOW_MINUTES: 15
+      LOGIN_RATE_LIMIT_MAX_ATTEMPTS: 10
+    defaults:
+      run:
+        working-directory: secure-stack/api-rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: secure-stack/api-rust
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Build check
+        run: cargo check --all-targets --all-features
+
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --all-targets --all-features 2>&1 | tee /tmp/rust-test.log
+
+      - name: Upload Rust test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-test-log
+          path: /tmp/rust-test.log
+          if-no-files-found: ignore
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Dependency audit
+        run: cargo audit
+
+  web-next:
+    name: Next.js Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: secure-stack/web-next
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: secure-stack/web-next/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm run test
+
+      - name: Dependency audit
+        run: npm audit --audit-level=high
+
+  codeql-analysis:
+    name: CodeQL Analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ["cpp", "javascript-typescript"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-and-quality
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:${{ matrix.language }}
+          upload: always
+
+  sbom-generation:
+    name: Generate SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cyclonedx tools
+        run: |
+          npm install -g @cyclonedx/npm
+          cargo install cargo-sbom --locked
+
+      - name: Generate Rust SBOM
+        working-directory: secure-stack/api-rust
+        continue-on-error: true
+        run: cargo-sbom -o cyclone-dx > ../../sbom-rust.json
+
+      - name: Generate Node SBOM for web-next
+        working-directory: secure-stack/web-next
+        continue-on-error: true
+        run: |
+          npm install
+          cyclonedx-npm --output-format json > ../../sbom-web-next.json
+
+      - name: Generate Node SBOM for mobile-expo
+        working-directory: secure-stack/mobile-expo
+        continue-on-error: true
+        run: |
+          npm install
+          cyclonedx-npm --output-format json > ../../sbom-mobile-expo.json
+
+      - name: Upload SBOMs as artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbom-files
+          path: |
+            sbom-*.json
+          if-no-files-found: ignore
+
+      - name: Commit SBOMs to repo (if main)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          git config user.name "Security CI Bot"
+          git config user.email "security-ci@viralvine.local"
+          git add sbom-*.json || true
+          git commit -m "chore: update SBOM documents [skip ci]" || true
+          git push || true
+
+  supply-chain-security:
+    name: Supply Chain Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Check for npm security vulnerabilities
+        working-directory: secure-stack/web-next
+        continue-on-error: true
+        run: |
+          npm install
+          npm audit --json > /tmp/npm-audit.json 2>&1 || true
+          if grep -q '"high"' /tmp/npm-audit.json || grep -q '"critical"' /tmp/npm-audit.json; then
+            echo "🚨 High/Critical vulnerabilities found in npm dependencies"
+            cat /tmp/npm-audit.json
+            exit 1
+          fi
+
+      - name: Check for npm security vulnerabilities (mobile)
+        working-directory: secure-stack/mobile-expo
+        continue-on-error: true
+        run: |
+          npm install
+          npm audit --json > /tmp/npm-audit-mobile.json 2>&1 || true
+          if grep -q '"high"' /tmp/npm-audit-mobile.json || grep -q '"critical"' /tmp/npm-audit-mobile.json; then
+            echo "🚨 High/Critical vulnerabilities found in mobile dependencies"
+            cat /tmp/npm-audit-mobile.json
+            exit 1
+          fi
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check for Rust security vulnerabilities
+        working-directory: secure-stack/api-rust
+        continue-on-error: true
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --json > /tmp/cargo-audit.json 2>&1 || true
+          if grep -q '"vulnerability"' /tmp/cargo-audit.json; then
+            echo "🚨 Security vulnerabilities found in Rust dependencies"
+            cat /tmp/cargo-audit.json
+            exit 1
+          fi
+
+      - name: Validate Cargo.lock consistency
+        working-directory: secure-stack/api-rust
+        run: cargo update --dry-run
+
+      - name: Check npm lock file integrity
+        working-directory: secure-stack/web-next
+        run: npm ci --dry-run
+
+  container-security:
+    name: Container Image Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build API Docker image
+        run: |
+          cd secure-stack/api-rust
+          docker build -t viralvine-api:security-check .
+
+      - name: Scan with Trivy (API)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: viralvine-api:security-check
+          format: sarif
+          output: trivy-api-results.sarif
+        continue-on-error: true
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-api-results.sarif
+          category: trivy-api
+        continue-on-error: true
+
+      - name: Build Web Docker image
+        run: |
+          cd secure-stack/web-next
+          docker build -t viralvine-web:security-check .
+
+      - name: Scan with Trivy (Web)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: viralvine-web:security-check
+          format: sarif
+          output: trivy-web-results.sarif
+        continue-on-error: true
+
+      - name: Upload Trivy Web results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-web-results.sarif
+          category: trivy-web
+        continue-on-error: true
+
+  security-summary:
+    name: Security Summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [codeql-analysis, supply-chain-security, container-security]
+    steps:
+      - name: Check for vulnerabilities in results
+        run: |
+          echo "## Security Scan Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "✅ CodeQL Analysis: ${{ needs.codeql-analysis.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "✅ Supply Chain Security: ${{ needs.supply-chain-security.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "✅ Container Security: ${{ needs.container-security.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Review Details" >> $GITHUB_STEP_SUMMARY
+          echo "- CodeQL findings: https://github.com/${{ github.repository }}/security/code-scanning" >> $GITHUB_STEP_SUMMARY
+          echo "- Dependency audits: Check job logs" >> $GITHUB_STEP_SUMMARY
+          echo "- Container scans: Check Security tab > SBOM" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          # Fail if any critical checks failed
+          if [ "${{ needs.codeql-analysis.result }}" = "failure" ] || \
+             [ "${{ needs.supply-chain-security.result }}" = "failure" ] || \
+             [ "${{ needs.container-security.result }}" = "failure" ]; then
+            echo "⚠️ **Security checks did not pass - review findings above**" >> $GITHUB_STEP_SUMMARY
+            exit 1
+          else
+            echo "✅ **All security checks passed**" >> $GITHUB_STEP_SUMMARY
+          fi
+

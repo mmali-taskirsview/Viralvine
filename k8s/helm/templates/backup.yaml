@@ -1,0 +1,181 @@
+{{- if .Values.backup.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: backup-sa
+  namespace: {{ .Values.global.namespace }}
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: backup-role
+  namespace: {{ .Values.global.namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["viralvine-secrets"]
+    verbs: ["get"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: backup-role-binding
+  namespace: {{ .Values.global.namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: backup-role
+subjects:
+  - kind: ServiceAccount
+    name: backup-sa
+    namespace: {{ .Values.global.namespace }}
+
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: daily-backup
+  namespace: {{ .Values.global.namespace }}
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      template:
+        spec:
+          serviceAccountName: backup-sa
+          restartPolicy: OnFailure
+          containers:
+            - name: backup
+              image: "{{ .Values.global.imageRegistry }}/{{ .Values.database.image.repository }}:{{ .Values.database.image.tag }}"
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -e
+                  BACKUP_FILE="/backup/backup-$(date +%Y%m%d-%H%M%S).sql.gz"
+                  BACKUP_DIR="/backup"
+                  RETENTION_DAYS={{ .Values.backup.retention }}
+                  
+                  mkdir -p $BACKUP_DIR
+                  
+                  echo "Starting backup..."
+                  export PGPASSWORD=$DATABASE_PASSWORD
+                  pg_dump -h viralvine-db -U $DATABASE_USER -d {{ .Values.database.postgresqlDatabase }} | \
+                    gzip -{{ .Values.backup.compressionLevel }} > $BACKUP_FILE
+                  
+                  echo "Backup completed: $BACKUP_FILE"
+                  ls -lh $BACKUP_FILE
+                  
+                  {{- if .Values.database.backup.s3Enabled }}
+                  echo "Uploading to S3..."
+                  aws s3 cp $BACKUP_FILE s3://{{ .Values.database.backup.s3Bucket }}/
+                  echo "S3 upload completed"
+                  {{- end }}
+                  
+                  echo "Cleaning up old backups (older than ${RETENTION_DAYS} days)..."
+                  find $BACKUP_DIR -name "backup-*.sql.gz" -mtime +${RETENTION_DAYS} -delete
+                  echo "Cleanup completed"
+              env:
+                - name: DATABASE_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: viralvine-secrets
+                      key: DATABASE_USER
+                - name: DATABASE_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: viralvine-secrets
+                      key: DATABASE_PASSWORD
+              {{- if .Values.database.backup.s3Enabled }}
+              env:
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: viralvine-secrets
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: viralvine-secrets
+                      key: AWS_SECRET_ACCESS_KEY
+                - name: AWS_DEFAULT_REGION
+                  value: {{ .Values.api.env.AWS_REGION }}
+              {{- end }}
+              volumeMounts:
+                - name: backup-storage
+                  mountPath: /backup
+          volumes:
+            - name: backup-storage
+              persistentVolumeClaim:
+                claimName: backup-pvc
+
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: database-maintenance
+  namespace: {{ .Values.global.namespace }}
+spec:
+  schedule: "0 3 * * 0"  # Sunday 3 AM UTC
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      template:
+        spec:
+          serviceAccountName: backup-sa
+          restartPolicy: OnFailure
+          containers:
+            - name: maintenance
+              image: "{{ .Values.global.imageRegistry }}/{{ .Values.database.image.repository }}:{{ .Values.database.image.tag }}"
+              command:
+                - /bin/bash
+                - -c
+                - |
+                  set -e
+                  export PGPASSWORD=$DATABASE_PASSWORD
+                  
+                  {{- if .Values.database.maintenance.analyzeEnabled }}
+                  echo "Running ANALYZE..."
+                  psql -h viralvine-db -U $DATABASE_USER -d {{ .Values.database.postgresqlDatabase }} -c "ANALYZE;"
+                  {{- end }}
+                  
+                  {{- if .Values.database.maintenance.reindexEnabled }}
+                  echo "Running REINDEX..."
+                  psql -h viralvine-db -U $DATABASE_USER -d {{ .Values.database.postgresqlDatabase }} -c "REINDEX DATABASE {{ .Values.database.postgresqlDatabase }};"
+                  {{- end }}
+                  
+                  {{- if .Values.database.maintenance.vacuumEnabled }}
+                  echo "Running VACUUM..."
+                  psql -h viralvine-db -U $DATABASE_USER -d {{ .Values.database.postgresqlDatabase }} -c "VACUUM ANALYZE;"
+                  {{- end }}
+                  
+                  echo "Maintenance completed!"
+              env:
+                - name: DATABASE_USER
+                  valueFrom:
+                    secretKeyRef:
+                      name: viralvine-secrets
+                      key: DATABASE_USER
+                - name: DATABASE_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: viralvine-secrets
+                      key: DATABASE_PASSWORD
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backup-pvc
+  namespace: {{ .Values.global.namespace }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: {{ .Values.storageClasses.fastSsd }}
+  resources:
+    requests:
+      storage: 500Gi
+{{- end }}

@@ -1,0 +1,137 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: viralvine
+
+# Common labels applied to all resources
+commonLabels:
+  app: viralvine
+  managed-by: kustomize
+  version: v1.0.0
+
+# Common annotations applied to all resources
+commonAnnotations:
+  deployment.kubernetes.io/description: "ViralVine - Ad Management Platform"
+  last-updated: "2026-03-18"
+
+# Resources to include
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - secrets.yaml
+  - rbac.yaml
+  - postgres.yaml
+  - redis.yaml
+  - backend.yaml
+  - api.yaml
+  - frontend.yaml
+  - ingress.yaml
+
+# Image references to update
+images:
+  - name: viralvine/backend
+    newTag: latest
+    newName: viralvine/backend
+  - name: viralvine/api
+    newTag: latest
+    newName: viralvine/api
+  - name: viralvine/frontend
+    newTag: latest
+    newName: viralvine/frontend
+
+# Replicas override (can be overridden in kustomization overlays)
+replicas:
+  - name: backend
+    count: 3
+  - name: api
+    count: 3
+  - name: frontend
+    count: 2
+
+# Variable substitutions (used in patches)
+vars:
+  - name: NAMESPACE
+    objref:
+      kind: Namespace
+      name: viralvine
+    fieldref:
+      fieldpath: metadata.name
+
+  - name: DB_HOST
+    objref:
+      kind: Service
+      name: postgres-service
+    fieldref:
+      fieldpath: metadata.name
+
+  - name: REDIS_HOST
+    objref:
+      kind: Service
+      name: redis-service
+    fieldref:
+      fieldpath: metadata.name
+
+# Strategic merge patches for customization
+patchesStrategicMerge:
+  - |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: backend
+    spec:
+      template:
+        metadata:
+          annotations:
+            kustomize.io/needs-hash: "true"
+
+  - |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: api
+    spec:
+      template:
+        metadata:
+          annotations:
+            kustomize.io/needs-hash: "true"
+
+  - |-
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: frontend
+    spec:
+      template:
+        metadata:
+          annotations:
+            kustomize.io/needs-hash: "true"
+
+# ConfigMap generator for dynamic content
+configMapGenerator:
+  - name: viralvine-config
+    behavior: merge
+    literals:
+      - DEPLOYMENT_TIMESTAMP="2026-03-18"
+      - KUSTOMIZED="true"
+
+# Namespace generation
+namespaceSelector:
+  matchLabels:
+    name: viralvine
+
+# Sort resources by group kind
+sortOptions:
+  order: fifo
+
+# Patches applied to specific resources
+patches:
+  - target:
+      kind: Deployment
+      labelSelector: "tier=api"
+    patch: |-
+      - op: add
+        path: /spec/template/metadata/labels/version
+        value: v1.0.0
+      - op: add
+        path: /spec/template/metadata/annotations/deployed-by
+        value: kustomize

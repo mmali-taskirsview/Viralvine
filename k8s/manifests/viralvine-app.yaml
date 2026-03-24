@@ -1,0 +1,545 @@
+---
+# Namespace for ViralVine application
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: viralvine
+  labels:
+    name: viralvine
+    environment: production
+
+---
+# ConfigMap for non-sensitive configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: viralvine-config
+  namespace: viralvine
+data:
+  RUST_LOG: "info"
+  DATABASE_POOL_SIZE: "50"
+  DATABASE_CONNECTION_TIMEOUT: "5"
+  REDIS_URL: "redis://redis-primary:6379/0"
+  API_PORT: "3002"
+  CORS_ORIGINS: "https://viralvine.app,https://admin.viralvine.app"
+  JWT_EXPIRY_HOURS: "24"
+  REFRESH_TOKEN_EXPIRY_DAYS: "30"
+  RATE_LIMIT_REQUESTS: "100"
+  RATE_LIMIT_WINDOW_SECONDS: "60"
+  ANALYTICS_REFRESH_INTERVAL_MINUTES: "5"
+  MAX_REQUEST_SIZE_MB: "10"
+  LOG_LEVEL: "INFO"
+  ENVIRONMENT: "production"
+
+---
+# Secrets for sensitive data
+apiVersion: v1
+kind: Secret
+metadata:
+  name: viralvine-secrets
+  namespace: viralvine
+type: Opaque
+stringData:
+  # Database credentials (base64 encoded in actual deployment)
+  DB_USER: "viralvine"
+  DB_PASSWORD: "REPLACE_WITH_STRONG_PASSWORD"
+  DB_HOST: "postgres-primary:5432"
+  DB_NAME: "viralvine"
+  
+  # JWT secret
+  JWT_SECRET: "REPLACE_WITH_RANDOM_32_CHAR_SECRET"
+  
+  # AWS/Cloud credentials (if using cloud storage)
+  AWS_ACCESS_KEY_ID: "REPLACE_WITH_AWS_KEY"
+  AWS_SECRET_ACCESS_KEY: "REPLACE_WITH_AWS_SECRET"
+  AWS_REGION: "us-east-1"
+  
+  # Email/SMS service (if applicable)
+  SMTP_PASSWORD: "REPLACE_WITH_SMTP_PASSWORD"
+
+---
+# Service Account for API pods
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: viralvine-api
+  namespace: viralvine
+
+---
+# ClusterRole for pod monitoring permissions
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: viralvine-pod-reader
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+
+---
+# ClusterRoleBinding to bind role to service account
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: viralvine-pod-reader-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: viralvine-pod-reader
+subjects:
+- kind: ServiceAccount
+  name: viralvine-api
+  namespace: viralvine
+
+---
+# PersistentVolumeClaim for application logs/data
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: viralvine-logs-pvc
+  namespace: viralvine
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 50Gi
+
+---
+# Deployment for Rust API
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: viralvine-api
+  namespace: viralvine
+  labels:
+    app: viralvine-api
+    version: production
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: viralvine-api
+  template:
+    metadata:
+      labels:
+        app: viralvine-api
+        version: production
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3002"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: viralvine-api
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      
+      # Init container to wait for database
+      initContainers:
+      - name: wait-for-db
+        image: busybox:1.35
+        command: ['sh', '-c', 'until nc -z ${DB_HOST} 5432; do echo waiting for db; sleep 2; done']
+        env:
+        - name: DB_HOST
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_HOST
+      
+      containers:
+      - name: api
+        image: viralvine/api:latest
+        imagePullPolicy: Always
+        
+        # Port configuration
+        ports:
+        - name: http
+          containerPort: 3002
+          protocol: TCP
+        - name: metrics
+          containerPort: 9090
+          protocol: TCP
+        
+        # Environment variables
+        env:
+        - name: RUST_LOG
+          valueFrom:
+            configMapKeyRef:
+              name: viralvine-config
+              key: RUST_LOG
+        - name: DATABASE_URL
+          value: "postgresql://$(DB_USER):$(DB_PASSWORD)@$(DB_HOST)/$(DB_NAME)"
+        - name: DB_USER
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_USER
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_PASSWORD
+        - name: DB_HOST
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_HOST
+        - name: DB_NAME
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: DB_NAME
+        - name: JWT_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: viralvine-secrets
+              key: JWT_SECRET
+        - name: REDIS_URL
+          valueFrom:
+            configMapKeyRef:
+              name: viralvine-config
+              key: REDIS_URL
+        - name: API_PORT
+          valueFrom:
+            configMapKeyRef:
+              name: viralvine-config
+              key: API_PORT
+        
+        # Health checks
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: http
+            scheme: HTTP
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: http
+            scheme: HTTP
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 2
+        
+        # Resource limits
+        resources:
+          requests:
+            cpu: 500m
+            memory: 512Mi
+          limits:
+            cpu: 1000m
+            memory: 1Gi
+        
+        # Startup probe for slow startup
+        startupProbe:
+          httpGet:
+            path: /health
+            port: http
+          initialDelaySeconds: 0
+          periodSeconds: 2
+          timeoutSeconds: 3
+          failureThreshold: 30  # 60 seconds total
+        
+        # Security context
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          capabilities:
+            drop:
+              - ALL
+        
+        # Volume mounts
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: logs
+          mountPath: /var/log/viralvine
+        
+        # Lifecycle hooks
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-c", "sleep 15"]  # Graceful shutdown window
+      
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      - name: logs
+        persistentVolumeClaim:
+          claimName: viralvine-logs-pvc
+      
+      # Pod disruption budget for availability
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - viralvine-api
+              topologyKey: kubernetes.io/hostname
+
+---
+# Service for API
+apiVersion: v1
+kind: Service
+metadata:
+  name: viralvine-api
+  namespace: viralvine
+  labels:
+    app: viralvine-api
+spec:
+  type: ClusterIP
+  selector:
+    app: viralvine-api
+  ports:
+  - name: http
+    port: 3002
+    targetPort: http
+    protocol: TCP
+  - name: metrics
+    port: 9090
+    targetPort: metrics
+    protocol: TCP
+  sessionAffinity: None
+
+---
+# Deployment for Next.js frontend
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: viralvine-web
+  namespace: viralvine
+  labels:
+    app: viralvine-web
+    version: production
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: viralvine-web
+  template:
+    metadata:
+      labels:
+        app: viralvine-web
+        version: production
+    spec:
+      serviceAccountName: viralvine-api
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      
+      containers:
+      - name: web
+        image: viralvine/web:latest
+        imagePullPolicy: Always
+        
+        ports:
+        - name: http
+          containerPort: 3000
+          protocol: TCP
+        
+        env:
+        - name: NEXT_PUBLIC_API_URL
+          value: "https://api.viralvine.app"
+        - name: NODE_ENV
+          value: "production"
+        
+        # Health checks
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+            scheme: HTTP
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+            scheme: HTTP
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 2
+        
+        # Resource limits
+        resources:
+          requests:
+            cpu: 250m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          capabilities:
+            drop:
+              - ALL
+        
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      
+      volumes:
+      - name: tmp
+        emptyDir: {}
+
+---
+# Service for frontend
+apiVersion: v1
+kind: Service
+metadata:
+  name: viralvine-web
+  namespace: viralvine
+  labels:
+    app: viralvine-web
+spec:
+  type: ClusterIP
+  selector:
+    app: viralvine-web
+  ports:
+  - name: http
+    port: 3000
+    targetPort: http
+    protocol: TCP
+
+---
+# Ingress for external access
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: viralvine-ingress
+  namespace: viralvine
+  annotations:
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/ssl-protocols: "TLSv1.2 TLSv1.3"
+    nginx.ingress.kubernetes.io/rate-limit: "100"
+    nginx.ingress.kubernetes.io/rate-limit-window: "1m"
+spec:
+  ingressClassName: nginx
+  tls:
+  - hosts:
+    - viralvine.app
+    - admin.viralvine.app
+    - api.viralvine.app
+    secretName: viralvine-tls
+  rules:
+  - host: viralvine.app
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: viralvine-web
+            port:
+              number: 3000
+  - host: admin.viralvine.app
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: viralvine-web
+            port:
+              number: 3000
+  - host: api.viralvine.app
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: viralvine-api
+            port:
+              number: 3002
+
+---
+# PodDisruptionBudget to maintain availability during disruptions
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: viralvine-api-pdb
+  namespace: viralvine
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: viralvine-api
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: viralvine-web-pdb
+  namespace: viralvine
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: viralvine-web
+
+---
+# NetworkPolicy to restrict traffic
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: viralvine-network-policy
+  namespace: viralvine
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: viralvine
+    - namespaceSelector:
+        matchLabels:
+          name: ingress-nginx
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: viralvine
+  - to:
+    - podSelector: {}
+    ports:
+    - protocol: TCP
+      port: 53  # DNS
+    - protocol: UDP
+      port: 53

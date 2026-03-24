@@ -1,0 +1,321 @@
+name: E2E Tests
+
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - 'web-next/**'
+      - 'simple-backend/**'
+      - 'secure-stack/api-rust/**'
+      - 'tests/e2e/**'
+      - '.github/workflows/e2e-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'web-next/**'
+      - 'simple-backend/**'
+      - 'secure-stack/api-rust/**'
+      - 'tests/e2e/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  checks: write
+  pull-requests: write
+
+env:
+  NODE_VERSION: '20'
+  RUST_VERSION: 'stable'
+  DATABASE_URL: 'postgresql://viralvine:viralvine@localhost:5432/viralvine_test'
+  JWT_SECRET: 'test_secret_12345678901234567890'
+  API_URL: 'http://localhost:3002'
+  FRONTEND_URL: 'http://localhost:3000'
+
+jobs:
+  smoke-tests:
+    name: Smoke Tests (PR)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: viralvine_test
+          POSTGRES_USER: viralvine
+          POSTGRES_PASSWORD: viralvine
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: secure-stack/api-rust
+
+      - name: Install dependencies (web)
+        working-directory: web-next
+        run: npm ci
+
+      - name: Install dependencies (Playwright)
+        working-directory: web-next
+        run: npx playwright install --with-deps chromium
+
+      - name: Build Rust API
+        working-directory: secure-stack/api-rust
+        run: |
+          cargo build --release 2>&1 | tee /tmp/build.log
+          if grep -q "error" /tmp/build.log; then exit 1; fi
+
+      - name: Start API server
+        working-directory: secure-stack/api-rust
+        run: |
+          ./target/release/viralvine > /tmp/api.log 2>&1 &
+          sleep 3
+          curl -f http://localhost:3002/health || exit 1
+
+      - name: Build Next.js
+        working-directory: web-next
+        run: npm run build
+
+      - name: Start Next.js server
+        working-directory: web-next
+        run: |
+          npm run start > /tmp/next.log 2>&1 &
+          sleep 5
+          curl -f http://localhost:3000 || exit 1
+
+      - name: Run smoke tests
+        working-directory: web-next
+        run: |
+          npx playwright test \
+            ../tests/e2e/critical-reporting-flow.spec.ts \
+            --project=chromium \
+            --grep="@smoke" \
+            --reporter=html,github,json,junit \
+            --reporter-open=never
+        env:
+          PLAYWRIGHT_JUNIT_OUTPUT_NAME: smoke-tests.xml
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-results
+          path: web-next/playwright-report/
+          if-no-files-found: ignore
+
+      - name: Publish test results
+        if: always()
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: web-next/test-results/smoke-tests.xml
+          check_name: Smoke Test Results
+          compare_to_earlier_commit: true
+
+      - name: Print logs on failure
+        if: failure()
+        run: |
+          echo "=== API Logs ===" && cat /tmp/api.log || echo "No API logs"
+          echo "=== Next.js Logs ===" && cat /tmp/next.log || echo "No Next.js logs"
+
+  full-e2e-tests:
+    name: Full E2E Suite (Main)
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: viralvine_test
+          POSTGRES_USER: viralvine
+          POSTGRES_PASSWORD: viralvine
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    strategy:
+      matrix:
+        browser: [chromium, firefox, webkit]
+        shard: [1, 2, 3]
+      fail-fast: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: secure-stack/api-rust
+
+      - name: Install dependencies (web)
+        working-directory: web-next
+        run: npm ci
+
+      - name: Install Playwright for ${{ matrix.browser }}
+        working-directory: web-next
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+
+      - name: Build Rust API
+        working-directory: secure-stack/api-rust
+        run: cargo build --release
+
+      - name: Start API server
+        working-directory: secure-stack/api-rust
+        run: |
+          ./target/release/viralvine > /tmp/api.log 2>&1 &
+          sleep 3
+          curl -f http://localhost:3002/health || exit 1
+
+      - name: Build and start Next.js
+        working-directory: web-next
+        run: |
+          npm run build
+          npm run start > /tmp/next.log 2>&1 &
+          sleep 5
+          curl -f http://localhost:3000 || exit 1
+
+      - name: Run E2E tests - ${{ matrix.browser }}
+        working-directory: web-next
+        run: |
+          npx playwright test \
+            ../tests/e2e/critical-reporting-flow.spec.ts \
+            ../tests/e2e/data-integrity-edge-cases.spec.ts \
+            --project=${{ matrix.browser }} \
+            --shard=${{ matrix.shard }}/3 \
+            --reporter=html,github,json,junit \
+            --reporter-open=never
+        env:
+          PLAYWRIGHT_JUNIT_OUTPUT_NAME: e2e-${{ matrix.browser }}-${{ matrix.shard }}.xml
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-results-${{ matrix.browser }}-shard${{ matrix.shard }}
+          path: web-next/playwright-report/
+          if-no-files-found: ignore
+
+      - name: Upload JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-reports
+          path: web-next/test-results/e2e-*.xml
+
+  test-report:
+    name: Test Report Summary
+    if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: full-e2e-tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all JUnit reports
+        uses: actions/download-artifact@v4
+        with:
+          name: junit-reports
+          path: test-results
+
+      - name: Publish test results
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        if: always()
+        with:
+          files: test-results/e2e-*.xml
+          check_name: E2E Test Results
+          comment_title: E2E Test Report
+
+      - name: Create commit comment
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            
+            let totalTests = 0;
+            let passedTests = 0;
+            let failedTests = 0;
+            
+            const resultsDir = 'test-results';
+            if (fs.existsSync(resultsDir)) {
+              fs.readdirSync(resultsDir).forEach(file => {
+                if (file.endsWith('.xml')) {
+                  const content = fs.readFileSync(path.join(resultsDir, file), 'utf8');
+                  const cases = content.match(/testcase/g) || [];
+                  const failures = content.match(/failure/g) || [];
+                  totalTests += cases.length;
+                  failedTests += failures.length;
+                  passedTests += cases.length - failures.length;
+                }
+              });
+            }
+            
+            const emoji = failedTests === 0 ? '✅' : '❌';
+            const body = `
+            ${emoji} **E2E Test Results**
+            
+            | Metric | Value |
+            |--------|-------|
+            | Total Tests | ${totalTests} |
+            | Passed | ${passedTests} |
+            | Failed | ${failedTests} |
+            | Success Rate | ${((passedTests / totalTests) * 100).toFixed(1)}% |
+            
+            [View full results](${context.server_url}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})
+            `;
+            
+            github.rest.repos.createCommitComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: context.sha,
+              body: body
+            });
+
+  e2e-status:
+    name: E2E Status Check
+    if: always()
+    needs: [smoke-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check status
+        run: |
+          if [ "${{ needs.smoke-tests.result }}" = "failure" ]; then
+            exit 1
+          fi

@@ -1,0 +1,279 @@
+{{- if .Values.prometheus.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    app: prometheus
+spec:
+  type: {{ .Values.prometheus.service.type }}
+  ports:
+    - port: {{ .Values.prometheus.service.port }}
+      targetPort: 9090
+  selector:
+    app: prometheus
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: prometheus
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    app: prometheus
+spec:
+  serviceName: prometheus
+  replicas: {{ .Values.prometheus.replicaCount }}
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      serviceAccountName: prometheus
+      containers:
+        - name: prometheus
+          image: "{{ .Values.global.imageRegistry }}/{{ .Values.prometheus.image.repository }}:{{ .Values.prometheus.image.tag }}"
+          imagePullPolicy: {{ .Values.prometheus.image.pullPolicy }}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus/
+            - --storage.tsdb.retention.time={{ .Values.prometheus.config.retentionTime }}
+            - --web.enable-lifecycle
+          ports:
+            - containerPort: 9090
+              name: prometheus
+          resources:
+            {{- toYaml .Values.prometheus.resources | nindent 12 }}
+          volumeMounts:
+            - name: prometheus-storage
+              mountPath: /prometheus
+            - name: prometheus-config
+              mountPath: /etc/prometheus
+  volumeClaimTemplates:
+    - metadata:
+        name: prometheus-storage
+      spec:
+        accessModes: [ "{{ .Values.prometheus.persistence.accessMode }}" ]
+        storageClassName: {{ .Values.prometheus.persistence.storageClass }}
+        resources:
+          requests:
+            storage: {{ .Values.prometheus.persistence.size }}
+  volumes:
+    - name: prometheus-config
+      configMap:
+        name: prometheus-config
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: {{ .Values.global.namespace }}
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus
+rules:
+  - apiGroups: [""]
+    resources:
+      - nodes
+      - nodes/proxy
+      - services
+      - endpoints
+      - pods
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["extensions"]
+    resources:
+      - ingresses
+    verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: {{ .Values.global.namespace }}
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: {{ .Values.global.namespace }}
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: {{ .Values.prometheus.config.scrapeInterval }}
+      evaluation_interval: {{ .Values.prometheus.config.evaluationInterval }}
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets:
+                - alertmanager:9093
+    rule_files:
+      - '/etc/prometheus/rules/*.yml'
+    scrape_configs:
+      - job_name: 'prometheus'
+        static_configs:
+          - targets: ['localhost:9090']
+      
+      - job_name: 'viralvine-api'
+        static_configs:
+          - targets: ['viralvine-api:9090']
+        scrape_interval: {{ .Values.serviceMonitor.interval }}
+      
+      - job_name: 'kubernetes-pods'
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names:
+                - {{ .Values.global.namespace }}
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: true
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+            action: replace
+            target_label: __metrics_path__
+            regex: (.+)
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+
+  rules.yml: |
+    groups:
+      - name: viralvine
+        interval: 30s
+        rules:
+          - alert: APIDown
+            expr: up{job="viralvine-api"} == 0
+            for: 2m
+            annotations:
+              summary: "API instance is down"
+          
+          - alert: HighErrorRate
+            expr: rate(api_errors_total[5m]) > 0.05
+            for: 5m
+            annotations:
+              summary: "High error rate detected (>5%)"
+          
+          - alert: HighLatency
+            expr: histogram_quantile(0.95, rate(api_response_time_seconds_bucket[5m])) > 0.5
+            for: 5m
+            annotations:
+              summary: "High API latency (p95 >500ms)"
+          
+          - alert: HighMemoryUsage
+            expr: container_memory_usage_bytes{pod=~"viralvine-.*"} > 0.9 * container_spec_memory_limit_bytes{pod=~"viralvine-.*"}
+            for: 5m
+            annotations:
+              summary: "High memory usage detected"
+
+{{- if .Values.alertmanager.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    app: alertmanager
+spec:
+  type: {{ .Values.alertmanager.service.type }}
+  ports:
+    - port: {{ .Values.alertmanager.service.port }}
+      targetPort: 9093
+  selector:
+    app: alertmanager
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  namespace: {{ .Values.global.namespace }}
+  labels:
+    app: alertmanager
+spec:
+  replicas: {{ .Values.alertmanager.replicaCount }}
+  selector:
+    matchLabels:
+      app: alertmanager
+  template:
+    metadata:
+      labels:
+        app: alertmanager
+    spec:
+      containers:
+        - name: alertmanager
+          image: "{{ .Values.global.imageRegistry }}/{{ .Values.alertmanager.image.repository }}:{{ .Values.alertmanager.image.tag }}"
+          imagePullPolicy: {{ .Values.alertmanager.image.pullPolicy }}
+          args:
+            - --config.file=/etc/alertmanager/config.yml
+            - --storage.path=/alertmanager
+          ports:
+            - containerPort: 9093
+              name: alertmanager
+          resources:
+            {{- toYaml .Values.alertmanager.resources | nindent 12 }}
+          volumeMounts:
+            - name: alertmanager-config
+              mountPath: /etc/alertmanager
+            - name: alertmanager-storage
+              mountPath: /alertmanager
+      volumes:
+        - name: alertmanager-config
+          configMap:
+            name: alertmanager-config
+        - name: alertmanager-storage
+          emptyDir: {}
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  namespace: {{ .Values.global.namespace }}
+data:
+  config.yml: |
+    global:
+      resolve_timeout: 5m
+    
+    route:
+      group_by: []
+      group_wait: 30s
+      group_interval: 5m
+      receiver: default
+      routes:
+        - match:
+            severity: critical
+          receiver: critical
+          continue: true
+    
+    receivers:
+      - name: default
+        slack_configs:
+          - api_url: {{ .Values.alertmanager.config.slackWebhook | quote }}
+            channel: {{ .Values.alert.critical_slack_channel | quote }}
+      
+      - name: critical
+        slack_configs:
+          - api_url: {{ .Values.alertmanager.config.slackWebhook | quote }}
+            channel: {{ .Values.alert.critical_slack_channel | quote }}
+{{- end }}
+{{- end }}

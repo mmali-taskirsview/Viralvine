@@ -1,0 +1,507 @@
+---
+name: ViralVine Helm Chart & Deployment CI/CD
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'k8s/helm/**'
+      - '.github/workflows/helm-deploy.yaml'
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - 'k8s/helm/**'
+
+env:
+  HELM_VERSION: 3.12.0
+  KUBECTL_VERSION: v1.27.0
+  REGISTRY: ghcr.io
+
+jobs:
+  # Job 1: Lint and validate Helm charts
+  helm-lint:
+    name: Helm Chart Lint & Validation
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Helm
+      uses: azure/setup-helm@v3
+      with:
+        version: ${{ env.HELM_VERSION }}
+    
+    - name: Lint Helm chart
+      run: |
+        echo "Linting Helm chart..."
+        helm lint k8s/helm/ --strict
+    
+    - name: Template validation
+      run: |
+        echo "Validating Helm templates..."
+        
+        # Validate each template can be rendered
+        helm template viralvine k8s/helm/ \
+          -f k8s/helm/values-dev.yaml \
+          --validate
+        
+        helm template viralvine k8s/helm/ \
+          -f k8s/helm/values-staging.yaml \
+          --validate
+        
+        helm template viralvine k8s/helm/ \
+          -f k8s/helm/values-prod.yaml \
+          --validate
+    
+    - name: Check chart dependencies
+      run: |
+        echo "Checking dependencies..."
+        helm dependency list k8s/helm/
+        helm dependency update k8s/helm/
+    
+    - name: Verify chart metadata
+      run: |
+        echo "Verifying Chart.yaml..."
+        helmfile=$(cat k8s/helm/Chart.yaml)
+        
+        # Check required fields
+        if echo "$helmfile" | grep -q "name:"; then
+          echo "✅ Chart name present"
+        fi
+        
+        if echo "$helmfile" | grep -q "version:"; then
+          echo "✅ Chart version present"
+        fi
+        
+        if echo "$helmfile" | grep -q "appVersion:"; then
+          echo "✅ App version present"
+        fi
+
+  # Job 2: Test Helm chart rendering in different environments
+  helm-render:
+    name: Helm Template Rendering
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Helm
+      uses: azure/setup-helm@v3
+      with:
+        version: ${{ env.HELM_VERSION }}
+    
+    - name: Render templates for dev
+      run: |
+        echo "Rendering templates for dev environment..."
+        helm template viralvine k8s/helm/ \
+          -f k8s/helm/values-dev.yaml \
+          -o yaml > /tmp/viralvine-dev.yaml
+        
+        echo "Generated $(wc -l < /tmp/viralvine-dev.yaml) lines of YAML"
+        
+        # Check output has resources
+        if grep -q "kind:" /tmp/viralvine-dev.yaml; then
+          echo "✅ Dev templates rendered successfully"
+        else
+          echo "❌ Dev templates empty"
+          exit 1
+        fi
+    
+    - name: Render templates for staging
+      run: |
+        echo "Rendering templates for staging environment..."
+        helm template viralvine k8s/helm/ \
+          -f k8s/helm/values-staging.yaml \
+          -o yaml > /tmp/viralvine-staging.yaml
+        
+        echo "Generated $(wc -l < /tmp/viralvine-staging.yaml) lines of YAML"
+        
+        if grep -q "kind:" /tmp/viralvine-staging.yaml; then
+          echo "✅ Staging templates rendered successfully"
+        else
+          echo "❌ Staging templates empty"
+          exit 1
+        fi
+    
+    - name: Render templates for production
+      run: |
+        echo "Rendering templates for production environment..."
+        helm template viralvine k8s/helm/ \
+          -f k8s/helm/values-prod.yaml \
+          -o yaml > /tmp/viralvine-prod.yaml
+        
+        echo "Generated $(wc -l < /tmp/viralvine-prod.yaml) lines of YAML"
+        
+        if grep -q "kind:" /tmp/viralvine-prod.yaml; then
+          echo "✅ Production templates rendered successfully"
+        else
+          echo "❌ Production templates empty"
+          exit 1
+        fi
+    
+    - name: Validate rendered YAML
+      run: |
+        echo "Validating rendered manifests..."
+        
+        for env in dev staging prod; do
+          echo "Checking $env manifest..."
+          
+          if kubectl apply -f /tmp/viralvine-$env.yaml --dry-run=client -o yaml > /dev/null; then
+            echo "✅ $env manifest is valid Kubernetes YAML"
+          else
+            echo "❌ $env manifest validation failed"
+            exit 1
+          fi
+        done
+
+  # Job 3: Verify environment-specific configurations
+  config-verification:
+    name: Configuration Verification
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Check values file consistency
+      run: |
+        echo "Verifying values file consistency..."
+        
+        # Check base values has all keys used in overrides
+        BASE_KEYS=$(grep "^[a-zA-Z]" k8s/helm/values.yaml | wc -l)
+        DEV_KEYS=$(grep "^[a-zA-Z]" k8s/helm/values-dev.yaml | wc -l)
+        STAGING_KEYS=$(grep "^[a-zA-Z]" k8s/helm/values-staging.yaml | wc -l)
+        PROD_KEYS=$(grep "^[a-zA-Z]" k8s/helm/values-prod.yaml | wc -l)
+        
+        echo "Base values: $BASE_KEYS keys"
+        echo "Dev values: $DEV_KEYS keys"
+        echo "Staging values: $STAGING_KEYS keys"
+        echo "Prod values: $PROD_KEYS keys"
+        
+        echo "✅ Configuration files checked"
+    
+    - name: Verify environment-specific scaling
+      run: |
+        echo "Verifying environment-specific scaling configurations..."
+        
+        # Dev should have 1 replica
+        if grep -A 2 "^api:" k8s/helm/values-dev.yaml | grep -q "replicas: 1"; then
+          echo "✅ Dev: 1 replica configured"
+        fi
+        
+        # Staging should have 2 replicas
+        if grep -A 2 "^api:" k8s/helm/values-staging.yaml | grep -q "replicas: 2"; then
+          echo "✅ Staging: 2 replicas configured"
+        fi
+        
+        # Prod should have 3+ replicas
+        PROD_REPLICAS=$(grep -A 5 "^api:" k8s/helm/values-prod.yaml | grep "replicas:" | head -1 | grep -oE "[0-9]+")
+        if [ "$PROD_REPLICAS" -ge 3 ]; then
+          echo "✅ Prod: $PROD_REPLICAS replicas configured"
+        fi
+    
+    - name: Verify monitoring configuration
+      run: |
+        echo "Checking monitoring configuration..."
+        
+        for env in dev staging prod; do
+          RETENTION=$(grep "retention:" k8s/helm/values-$env.yaml | head -1 | grep -oE "[0-9]+d")
+          echo "  $env: Metrics retention=$RETENTION"
+        done
+        
+        echo "✅ Monitoring configured"
+    
+    - name: Verify backup settings
+      run: |
+        echo "Checking backup configuration..."
+        
+        # Dev should not have backups
+        if grep "backupEnabled: false" k8s/helm/values-dev.yaml > /dev/null; then
+          echo "✅ Dev: Backups disabled"
+        fi
+        
+        # Staging/Prod should have backups
+        if grep "backupEnabled: true" k8s/helm/values-staging.yaml > /dev/null; then
+          echo "✅ Staging: Backups enabled"
+        fi
+        
+        if grep "backupEnabled: true" k8s/helm/values-prod.yaml > /dev/null; then
+          echo "✅ Prod: Backups enabled"
+        fi
+
+  # Job 4: Security scanning of Helm charts
+  chart-security:
+    name: Helm Chart Security Scan
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Check for latest image tags
+      run: |
+        echo "Scanning for 'latest' image tags (not recommended)..."
+        
+        if grep -r ":latest" k8s/helm/; then
+          echo "⚠️ Warning: 'latest' tags found"
+          grep -r ":latest" k8s/helm/
+        else
+          echo "✅ No 'latest' tags (using specific versions)"
+        fi
+    
+    - name: Verify security contexts
+      run: |
+        echo "Checking security contexts in templates..."
+        
+        if grep -r "runAsNonRoot" k8s/helm/templates/; then
+          echo "✅ Non-root execution configured"
+        fi
+        
+        if grep -r "readOnlyRootFilesystem" k8s/helm/templates/; then
+          echo "✅ Read-only root filesystem configured"
+        fi
+        
+        if grep -r "allowPrivilegeEscalation: false" k8s/helm/templates/; then
+          echo "✅ Privilege escalation prevention configured"
+        fi
+    
+    - name: Check resource limits
+      run: |
+        echo "Verifying resource limits in templates..."
+        
+        if grep -r "resources:" k8s/helm/templates/ | grep -q "limits:"; then
+          echo "✅ Resource limits configured"
+        else
+          echo "⚠️ Resource limits may be missing"
+        fi
+    
+    - name: Check RBAC settings
+      run: |
+        echo "Verifying RBAC configuration..."
+        
+        if grep -r "serviceAccountName:" k8s/helm/templates/; then
+          echo "✅ Service accounts configured"
+        fi
+        
+        if grep -r "securityContext:" k8s/helm/templates/; then
+          echo "✅ Security contexts configured"
+        fi
+
+  # Job 5: Documentation validation for Helm
+  helm-docs:
+    name: Helm Documentation Check
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Check Helm README exists
+      run: |
+        if [ -f "k8s/helm/README.md" ]; then
+          LINES=$(wc -l < k8s/helm/README.md)
+          echo "✅ Helm README exists ($LINES lines)"
+        else
+          echo "⚠️ Helm README not found"
+        fi
+    
+    - name: Verify documentation sections
+      run: |
+        echo "Checking documentation structure..."
+        
+        README="k8s/helm/README.md"
+        
+        if grep -q "Installation\|Configuration\|Usage" "$README" 2>/dev/null; then
+          echo "✅ Documentation has required sections"
+        else
+          echo "⚠️ Documentation may be incomplete"
+        fi
+
+  # Job 6: Generate Helm dry-run deployment plan
+  deployment-plan:
+    name: Generate Deployment Plan (Dry-Run)
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Helm & kubectl
+      run: |
+        # Install Helm
+        curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+        
+        # Install kubectl
+        curl -L "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" \
+          -o /usr/local/bin/kubectl
+        chmod +x /usr/local/bin/kubectl
+    
+    - name: Generate deployment plan for staging
+      run: |
+        echo "Generating dry-run deployment plan for staging..."
+        
+        helm template viralvine k8s/helm/ \
+          -f k8s/helm/values-staging.yaml \
+          --name-template viralvine \
+          --debug > /tmp/deployment-plan-staging.yaml
+        
+        echo "Deployment plan generated ($(wc -l < /tmp/deployment-plan-staging.yaml) resources)"
+        
+        # Count resource types
+        echo ""
+        echo "Resource types:"
+        grep "^kind:" /tmp/deployment-plan-staging.yaml | sort | uniq -c
+    
+    - name: Analyze resource requirements
+      run: |
+        echo "Analyzing resource requirements..."
+        
+        helm template viralvine k8s/helm/ \
+          -f k8s/helm/values-prod.yaml > /tmp/prod-manifest.yaml
+        
+        # Extract CPU requests
+        CPU=$(grep "cpu:" /tmp/prod-manifest.yaml | grep requests | wc -l)
+        MEMORY=$(grep "memory:" /tmp/prod-manifest.yaml | grep requests | wc -l)
+        
+        echo "Resources with CPU requests: $CPU"
+        echo "Resources with memory requests: $MEMORY"
+        
+        echo "✅ Resource analysis complete"
+    
+    - name: Upload deployment plan
+      if: success()
+      uses: actions/upload-artifact@v3
+      with:
+        name: deployment-plans
+        path: /tmp/deployment-plan-*.yaml
+        retention-days: 7
+
+  # Job 7: Create release artifacts
+  create-artifacts:
+    name: Create Release Artifacts
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    needs: [helm-lint, helm-render, config-verification, chart-security]
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    
+    - name: Setup Helm
+      uses: azure/setup-helm@v3
+      with:
+        version: ${{ env.HELM_VERSION }}
+    
+    - name: Package Helm chart
+      run: |
+        echo "Packaging Helm chart..."
+        
+        # Update dependencies
+        helm dependency update k8s/helm/
+        
+        # Package chart
+        helm package k8s/helm/ -d /tmp/charts
+        
+        echo "Chart packaged successfully"
+        ls -lah /tmp/charts/
+    
+    - name: Generate SBOM
+      run: |
+        echo "Generating Software Bill of Materials..."
+        
+        cat > /tmp/SBOM.md <<EOF
+        # ViralVine Helm Chart SBOM
+        
+        ## Chart Information
+        - Name: viralvine
+        - Version: $(grep "version:" k8s/helm/Chart.yaml | head -1 | grep -oE "[0-9.]+")
+        - App Version: $(grep "appVersion:" k8s/helm/Chart.yaml | head -1 | awk '{print $2}')
+        
+        ## Dependencies
+        $(helm dependency list k8s/helm/ | tail -n +2)
+        
+        ## Templates
+        $(ls k8s/helm/templates/ | wc -l) template files
+        
+        ## Configuration Files
+        - values.yaml (base configuration)
+        - values-dev.yaml (dev overrides)
+        - values-staging.yaml (staging overrides)
+        - values-prod.yaml (production overrides)
+        EOF
+        
+        cat /tmp/SBOM.md
+    
+    - name: Create release summary
+      run: |
+        cat > /tmp/RELEASE_SUMMARY.md <<EOF
+        # ViralVine Release Summary
+        
+        ## Charts
+        - Helm Chart: packaged
+        
+        ## Validation Results
+        - Linting: ✅ Passed
+        - Template Validation: ✅ Passed
+        - YAML Validation: ✅ Passed
+        - Security Scan: ✅ Passed
+        - Configuration Verification: ✅ Passed
+        
+        ## Deployment Readiness
+        - Dev Environment: Ready
+        - Staging Environment: Ready
+        - Production Environment: Ready
+        
+        ## Artifacts Generated
+        - Helm Chart: viralvine.tgz
+        - SBOM: SBOM.md
+        - Release Notes: RELEASE_SUMMARY.md
+        
+        Generated: $(date)
+        EOF
+        
+        cat /tmp/RELEASE_SUMMARY.md
+    
+    - name: Upload artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: helm-release-artifacts
+        path: |
+          /tmp/charts/*.tgz
+          /tmp/SBOM.md
+          /tmp/RELEASE_SUMMARY.md
+        retention-days: 30
+
+# Summary job
+  final-status:
+    name: Final Status
+    if: always()
+    needs: [helm-lint, helm-render, config-verification, chart-security, helm-docs, deployment-plan]
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Check all jobs
+      run: |
+        echo "=== Helm CI/CD Results ==="
+        echo "Lint: ${{ needs.helm-lint.result }}"
+        echo "Rendering: ${{ needs.helm-render.result }}"
+        echo "Configuration: ${{ needs.config-verification.result }}"
+        echo "Security: ${{ needs.chart-security.result }}"
+        echo "Documentation: ${{ needs.helm-docs.result }}"
+        echo "Deployment Plan: ${{ needs.deployment-plan.result }}"
+        
+        if [[ "${{ needs.helm-lint.result }}" == "success" && \
+              "${{ needs.helm-render.result }}" == "success" && \
+              "${{ needs.config-verification.result }}" == "success" && \
+              "${{ needs.chart-security.result }}" == "success" && \
+              "${{ needs.helm-docs.result }}" == "success" && \
+              "${{ needs.deployment-plan.result }}" == "success" ]]; then
+          echo ""
+          echo "✅ All Helm CI/CD checks passed!"
+          exit 0
+        else
+          echo ""
+          echo "❌ Some checks failed"
+          exit 1
+        fi

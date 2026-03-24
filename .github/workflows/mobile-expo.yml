@@ -1,0 +1,49 @@
+name: Mobile Expo Checks
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-expo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  expo-mobile:
+    name: Expo Mobile Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: secure-stack/mobile-expo
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: secure-stack/mobile-expo/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check Expo configuration
+        run: npx expo doctor --fix-dependencies
+
+      - name: Build web bundle (validation only)
+        run: npm run web --validate-only || npx expo export --platform web
+
+      - name: Dependency audit
+        run: npm audit --audit-level=high
+
+      - name: Check for console warnings/errors
+        run: |
+          npm run start --verbose 2>&1 | grep -i "error\|warning" && exit 1 || true

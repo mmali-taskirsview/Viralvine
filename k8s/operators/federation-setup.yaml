@@ -1,0 +1,520 @@
+---
+# Multi-Cluster Federation Setup for ViralVine
+# Enables deployment and management across multiple Kubernetes clusters
+
+# ClusterRole for federation controller
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: viralvine-federation-controller
+rules:
+  # Cluster Resources
+  - apiGroups: [""]
+    resources: ["configmaps", "secrets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["viralvine.io"]
+    resources: ["viralvinedeployments", "viralvineclusters"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  # Cross-cluster communication
+  - apiGroups: ["federation.k8s.io"]
+    resources: ["clusterclaims", "clusters"]
+    verbs: ["get", "list", "watch"]
+  # Service and Endpoint management
+  - apiGroups: [""]
+    resources: ["services", "endpoints"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  # Status updates
+  - apiGroups: ["viralvine.io"]
+    resources: ["viralvinedeployments/status", "viralvineclusters/status"]
+    verbs: ["get", "update", "patch"]
+
+---
+# ServiceAccount for federation controller
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: viralvine-federation-controller
+  namespace: viralvine-system
+
+---
+# ClusterRoleBinding for federation
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: viralvine-federation-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: viralvine-federation-controller
+subjects:
+  - kind: ServiceAccount
+    name: viralvine-federation-controller
+    namespace: viralvine-system
+
+---
+# CRD for ViralVineCluster (federation member)
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: viralbineclusters.viralvine.io
+spec:
+  group: viralvine.io
+  names:
+    kind: ViralVineCluster
+    plural: viralbineclusters
+    shortNames:
+      - vvc
+  scope: Cluster
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - name
+                - region
+                - kubeConfig
+              properties:
+                name:
+                  type: string
+                  description: "Cluster name (unique identifier)"
+                  minLength: 1
+                  maxLength: 63
+                region:
+                  type: string
+                  description: "Geographic region (us-west, eu-central, ap-south, etc.)"
+                  enum:
+                    - "us-west-1"
+                    - "us-west-2"
+                    - "us-east-1"
+                    - "eu-central-1"
+                    - "eu-west-1"
+                    - "ap-south-1"
+                    - "ap-southeast-1"
+                purpose:
+                  type: string
+                  description: "Cluster purpose"
+                  enum:
+                    - "primary"
+                    - "secondary"
+                    - "edge"
+                    - "backup"
+                  default: "secondary"
+                kubeConfig:
+                  type: object
+                  description: "Kubeconfig secret reference"
+                  properties:
+                    secretRef:
+                      type: object
+                      required:
+                        - name
+                        - namespace
+                      properties:
+                        name:
+                          type: string
+                        namespace:
+                          type: string
+                        key:
+                          type: string
+                          default: "kubeconfig"
+                capacity:
+                  type: object
+                  description: "Cluster resource capacity"
+                  properties:
+                    cpu:
+                      type: string
+                      default: "32"
+                    memory:
+                      type: string
+                      default: "128Gi"
+                    pods:
+                      type: integer
+                      default: 1000
+                    storage:
+                      type: string
+                      default: "1000Gi"
+                labels:
+                  type: object
+                  additionalProperties:
+                    type: string
+                  description: "Labels for cluster affinity"
+                taints:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      key:
+                        type: string
+                      value:
+                        type: string
+                      effect:
+                        type: string
+                monitor:
+                  type: object
+                  description: "Monitoring configuration"
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                    prometheusUrl:
+                      type: string
+                    alertmanagerUrl:
+                      type: string
+            status:
+              type: object
+              properties:
+                ready:
+                  type: boolean
+                phase:
+                  type: string
+                  enum:
+                    - "Connecting"
+                    - "Connected"
+                    - "Ready"
+                    - "Unhealthy"
+                    - "Disconnected"
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      message:
+                        type: string
+                      lastUpdateTime:
+                        type: string
+                        format: date-time
+                availableCapacity:
+                  type: object
+                  properties:
+                    cpu:
+                      type: string
+                    memory:
+                      type: string
+                lastHeartbeat:
+                  type: string
+                  format: date-time
+
+---
+# CRD for FederatedDeployment (cross-cluster deployment)
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: federateddeployments.viralvine.io
+spec:
+  group: viralvine.io
+  names:
+    kind: FederatedDeployment
+    plural: federateddeployments
+    shortNames:
+      - fvd
+  scope: Namespaced
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - template
+                - placement
+              properties:
+                template:
+                  type: object
+                  description: "ViralVineDeployment template"
+                  x-preserve-unknown-fields: true
+                placement:
+                  type: object
+                  description: "Cluster placement policy"
+                  properties:
+                    clusters:
+                      type: array
+                      items:
+                        type: string
+                      description: "Target cluster names"
+                    replicas:
+                      type: object
+                      additionalProperties:
+                        type: integer
+                      description: "Replica count per cluster"
+                    strategy:
+                      type: string
+                      enum:
+                        - "all"
+                        - "round-robin"
+                        - "affinity-based"
+                        - "capacity-based"
+                      default: "round-robin"
+                    spreadAcrossRegions:
+                      type: boolean
+                      description: "Ensure geographic distribution"
+                      default: false
+                    minClusters:
+                      type: integer
+                      minimum: 1
+                      description: "Minimum clusters required for deployment"
+                      default: 1
+                sync:
+                  type: object
+                  description: "Synchronization policy"
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                    interval:
+                      type: string
+                      default: "30s"
+                    retryLimit:
+                      type: integer
+                      default: 3
+                failover:
+                  type: object
+                  description: "Failover policy"
+                  properties:
+                    enabled:
+                      type: boolean
+                      default: true
+                    priorityOrder:
+                      type: array
+                      items:
+                        type: string
+                      description: "Cluster failover priority"
+                    healthCheckInterval:
+                      type: string
+                      default: "20s"
+                    gracefulTerminationPeriod:
+                      type: string
+                      default: "30s"
+
+---
+# Federation Controller Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: viralvine-federation-controller
+  namespace: viralvine-system
+  labels:
+    app: viralvine-federation-controller
+    version: v1
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: viralvine-federation-controller
+  template:
+    metadata:
+      labels:
+        app: viralvine-federation-controller
+        version: v1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: viralvine-federation-controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: federation-controller
+          image: viralvine/federation-controller:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          env:
+            - name: FEDERATION_MODE
+              value: "active-passive"
+            - name: SYNC_INTERVAL
+              value: "30s"
+            - name: HEALTH_CHECK_INTERVAL
+              value: "20s"
+            - name: METRICS_PORT
+              value: "8080"
+            - name: LOG_LEVEL
+              value: "info"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: 1000m
+              memory: 1024Mi
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /var/cache
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - viralvine-federation-controller
+                topologyKey: kubernetes.io/hostname
+
+---
+# Service for federation controller metrics
+apiVersion: v1
+kind: Service
+metadata:
+  name: viralvine-federation-controller
+  namespace: viralvine-system
+  labels:
+    app: viralvine-federation-controller
+spec:
+  ports:
+    - name: metrics
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+    - name: health
+      port: 8081
+      targetPort: 8081
+      protocol: TCP
+  selector:
+    app: viralvine-federation-controller
+  type: ClusterIP
+
+---
+# ServiceMonitor for Prometheus federation metrics
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: viralvine-federation-controller
+  namespace: viralvine-system
+  labels:
+    app: viralvine-federation-controller
+spec:
+  selector:
+    matchLabels:
+      app: viralvine-federation-controller
+  endpoints:
+    - port: metrics
+      interval: 30s
+      path: /metrics
+
+---
+# NetworkPolicy for federation communication
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: viralvine-federation-communication
+  namespace: viralvine-system
+spec:
+  podSelector:
+    matchLabels:
+      app: viralvine-federation-controller
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow Prometheus scraping
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Allow health checks
+    - from:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8081
+  egress:
+    # Allow DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+    # Allow Kubernetes API
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 443
+    # Allow cluster-to-cluster communication
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: TCP
+          port: 6443
+        - protocol: TCP
+          port: 443
+
+---
+# ConfigMap with federation settings
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: federation-config
+  namespace: viralvine-system
+data:
+  federation-mode: "active-passive"
+  sync-interval: "30s"
+  health-check-interval: "20s"
+  heartbeat-timeout: "60s"
+  cluster-discovery-enabled: "true"
+  cluster-auto-register: "false"
+  placement-strategy: "round-robin"
+  failover-enabled: "true"
+  cross-cluster-service-routing: "enabled"

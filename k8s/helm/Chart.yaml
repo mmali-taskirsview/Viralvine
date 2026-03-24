@@ -1,0 +1,30 @@
+apiVersion: v2
+name: viralvine
+description: ViralVine - Crowdsourced Reporting & Real-time Moderation Platform
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+
+keywords:
+  - reporting
+  - moderation
+  - analytics
+  - kubernetes
+  - monitoring
+
+home: https://viralvine.app
+sources:
+  - https://github.com/viralvine/platform
+
+maintainers:
+  - name: ViralVine DevOps
+    email: devops@viralvine.app
+    url: https://github.com/viralvine
+
+dependencies: []
+
+icon: https://viralvine.app/logo.png
+
+annotations:
+  category: Platform
+  licenses: Apache-2.0

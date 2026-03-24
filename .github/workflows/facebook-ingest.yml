@@ -1,0 +1,140 @@
+name: Facebook Ingestion
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run without inserting/updating bulletins"
+        required: false
+        default: false
+        type: boolean
+      limit_per_source:
+        description: "Maximum posts to fetch per source"
+        required: false
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: facebook-ingest-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    name: Ingest Facebook Sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: viralvine_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d viralvine_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/viralvine_test
+      APP_ENV: development
+      JWT_SECRET: ci_secret_value_with_sufficient_length_12345
+      ALLOWED_ORIGINS: http://localhost:3000
+      FACEBOOK_GRAPH_API_BASE: https://graph.facebook.com/v20.0
+      FACEBOOK_ACCESS_TOKEN: ${{ secrets.FACEBOOK_ACCESS_TOKEN }}
+      FACEBOOK_INGEST_LIMIT_PER_SOURCE: 10
+      AUTO_PUBLISH_TRUST_THRESHOLD: 85
+    defaults:
+      run:
+        working-directory: secure-stack/api-rust
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Apply schema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          for migration in migrations/*.sql; do
+            echo "Applying ${migration}"
+            psql "$DATABASE_URL" -f "$migration"
+          done
+
+      - name: Count active sources
+        id: source_count
+        run: |
+          COUNT=$(psql "$DATABASE_URL" -Atc "SELECT COUNT(*) FROM facebook_sources WHERE is_active = TRUE")
+          echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
+
+      - name: Validate token when sources exist
+        if: steps.source_count.outputs.count != '0'
+        run: |
+          if [ -z "$FACEBOOK_ACCESS_TOKEN" ]; then
+            echo "FACEBOOK_ACCESS_TOKEN secret is not configured but active sources exist"
+            exit 1
+          fi
+
+      - name: Run ingestion
+        if: steps.source_count.outputs.count != '0'
+        shell: bash
+        run: |
+          set -o pipefail
+          DRY_RUN="false"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            DRY_RUN="${{ inputs.dry_run }}"
+          fi
+
+      - name: Skip note when no active sources
+        if: steps.source_count.outputs.count == '0'
+        run: |
+          echo "No active facebook_sources configured; ingestion run skipped."
+          echo "No active sources configured in database" > /tmp/facebook-ingest.log
+
+          LIMIT="${{ github.event.inputs.limit_per_source }}"
+          if [ -z "$LIMIT" ]; then
+            LIMIT="10"
+          fi
+
+          echo "Running ingestion with dry_run=${DRY_RUN}, limit_per_source=${LIMIT}"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            cargo run --bin ingest_facebook -- --dry-run --limit-per-source "$LIMIT" 2>&1 | tee /tmp/facebook-ingest.log
+          else
+            cargo run --bin ingest_facebook -- --limit-per-source "$LIMIT" 2>&1 | tee /tmp/facebook-ingest.log
+          fi
+
+      - name: Upload ingestion logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: facebook-ingestion-log
+          path: /tmp/facebook-ingest.log
+          if-no-files-found: warn
+
+      - name: Summarize ingestion run
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Facebook Ingestion"
+            echo ""
+            echo "- Event: ${{ github.event_name }}"
+            echo "- Job status: ${{ job.status }}"
+            echo "- Log artifact: facebook-ingestion-log"
+            echo ""
+            if [ -f /tmp/facebook-ingest.log ]; then
+              echo "### Log tail"
+              echo "\`\`\`text"
+              tail -n 40 /tmp/facebook-ingest.log
+              echo "\`\`\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

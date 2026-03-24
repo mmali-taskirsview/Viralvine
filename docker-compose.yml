@@ -1,0 +1,430 @@
+version: '3.9'
+
+# Phase 9: Complete Local Development Environment
+# This docker-compose provides a full production-like setup for development
+# Includes: Database, Caching, APIs, Frontend, Monitoring, Job Queues, and Admin Tools
+
+services:
+  # ========== CORE INFRASTRUCTURE ==========
+  
+  # PostgreSQL Database (Primary data store)
+  postgres:
+    image: postgres:15-alpine
+    container_name: viralvine-postgres
+    environment:
+      POSTGRES_USER: ${DB_USER:-viralvine}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-LocalDev123!@#}
+      POSTGRES_DB: ${DB_NAME:-viralvine_dev}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=en_US.UTF-8"
+    ports:
+      - "${DB_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./setup_database_simple.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./secure-stack/api-rust/migrations/001_init.sql:/docker-entrypoint-initdb.d/02-migrations.sql
+      - ./secure-stack/api-rust/migrations/002_facebook_ingestion.sql:/docker-entrypoint-initdb.d/03-facebook.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-viralvine}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - viralvine
+
+  # Redis Cache with Persistent Storage
+  redis:
+    image: redis:7-alpine
+    container_name: viralvine-redis
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-RedisPass123!@#}
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - viralvine
+
+  # ========== MONITORING & OBSERVABILITY ==========
+
+  # Elasticsearch for Logging
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.0
+    container_name: viralvine-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: curl -s http://localhost:9200 >/dev/null || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - viralvine
+
+  # Jaeger Collector (Distributed Tracing)
+  jaeger-collector:
+    image: jaegertracing/jaeger:1.40
+    container_name: viralvine-jaeger-collector
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    command:
+      - --es.server-urls=http://elasticsearch:9200
+      - --collector.otlp.enabled=true
+    ports:
+      - "14250:14250"
+      - "14268:14268"
+      - "9411:9411"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    networks:
+      - viralvine
+
+  # Jaeger Agent
+  jaeger-agent:
+    image: jaegertracing/jaeger:1.40
+    container_name: viralvine-jaeger-agent
+    command:
+      - --reporter.grpc.host-port=jaeger-collector:14250
+    ports:
+      - "6831:6831/udp"
+      - "6832:6832/udp"
+      - "5778:5778"
+    depends_on:
+      - jaeger-collector
+    networks:
+      - viralvine
+
+  # Jaeger Query UI
+  jaeger-query:
+    image: jaegertracing/jaeger:1.40
+    container_name: viralvine-jaeger-query
+    command:
+      - --es.server-urls=http://elasticsearch:9200
+    ports:
+      - "16686:16686"
+    depends_on:
+      - jaeger-collector
+      - elasticsearch
+    networks:
+      - viralvine
+
+  # Prometheus Metrics
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: viralvine-prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+    ports:
+      - "9090:9090"
+    networks:
+      - viralvine
+
+  # Grafana Dashboards
+  grafana:
+    image: grafana/grafana:latest
+    container_name: viralvine-grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-ChangeMe123!@#}
+      GF_SECURITY_ADMIN_USER: admin
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+    volumes:
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "3010:3000"
+    depends_on:
+      - prometheus
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:3000/api/health | grep -q ok"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - viralvine
+
+  # Loki Log Aggregation
+  loki:
+    image: grafana/loki:latest
+    container_name: viralvine-loki
+    ports:
+      - "3100:3100"
+    volumes:
+      - loki_data:/tmp/loki
+    networks:
+      - viralvine
+
+  # ========== APPLICATIONS ==========
+
+  # Node.js Backend
+  backend:
+    build:
+      context: ./simple-backend
+      dockerfile: Dockerfile
+    container_name: viralvine-backend
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: ${BACKEND_PORT:-3001}
+      DATABASE_URL: postgresql://${DB_USER:-viralvine}:${DB_PASSWORD:-LocalDev123!@#}@postgres:5432/${DB_NAME:-viralvine_dev}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-RedisPass123!@#}@redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-key-change-in-production}
+      SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      FACEBOOK_APP_ID: ${FACEBOOK_APP_ID:-}
+      FACEBOOK_APP_SECRET: ${FACEBOOK_APP_SECRET:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      JAEGER_AGENT_HOST: jaeger-agent
+      JAEGER_AGENT_PORT: 6831
+    ports:
+      - "${BACKEND_PORT:-3001}:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./simple-backend:/app
+      - /app/node_modules
+    networks:
+      - viralvine
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # Rust API
+  api:
+    build:
+      context: ./secure-stack/api-rust
+      dockerfile: Dockerfile
+    container_name: viralvine-api
+    environment:
+      RUST_LOG: ${RUST_LOG:-info,actix_web=debug}
+      DATABASE_URL: postgresql://${DB_USER:-viralvine}:${DB_PASSWORD:-LocalDev123!@#}@postgres:5432/${DB_NAME:-viralvine_dev}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-RedisPass123!@#}@redis:6379/0
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-key-change-in-production}
+      PORT: ${API_PORT:-8000}
+      JAEGER_AGENT_HOST: jaeger-agent
+      JAEGER_AGENT_PORT: 6831
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./secure-stack/api-rust/src:/app/src
+      - ./secure-stack/api-rust/Cargo.toml:/app/Cargo.toml
+      - ./secure-stack/api-rust/Cargo.lock:/app/Cargo.lock
+    networks:
+      - viralvine
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # Next.js Web App
+  web:
+    build:
+      context: ./secure-stack/web-next
+      dockerfile: Dockerfile
+    container_name: viralvine-web
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      NEXT_PUBLIC_BACKEND_URL: ${NEXT_PUBLIC_BACKEND_URL:-http://localhost:3001}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    depends_on:
+      - api
+      - backend
+    volumes:
+      - ./secure-stack/web-next:/app
+      - /app/.next
+      - /app/node_modules
+    networks:
+      - viralvine
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # React Native (Expo) Mobile App
+  mobile:
+    build:
+      context: ./secure-stack/mobile-expo
+      dockerfile: Dockerfile
+    container_name: viralvine-mobile
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      REACT_APP_API_URL: ${REACT_APP_API_URL:-http://localhost:8000}
+      REACT_APP_BACKEND_URL: ${REACT_APP_BACKEND_URL:-http://localhost:3001}
+    ports:
+      - "${MOBILE_PORT:-19000}:19000"
+      - "19001:19001"
+    volumes:
+      - ./secure-stack/mobile-expo:/app
+      - /app/node_modules
+    networks:
+      - viralvine
+    restart: unless-stopped
+
+  # ========== JOB WORKERS ==========
+
+  # Webhook Job Worker
+  job-worker-webhooks:
+    build:
+      context: ./simple-backend
+      dockerfile: Dockerfile
+    container_name: viralvine-job-webhooks
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      JOB_QUEUE: webhooks
+      CONCURRENCY: 5
+      DATABASE_URL: postgresql://${DB_USER:-viralvine}:${DB_PASSWORD:-LocalDev123!@#}@postgres:5432/${DB_NAME:-viralvine_dev}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-RedisPass123!@#}@redis:6379/0
+      JAEGER_AGENT_HOST: jaeger-agent
+      JAEGER_AGENT_PORT: 6831
+    command: node simple-backend/workers/webhook-worker.js
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./simple-backend:/app
+      - /app/node_modules
+    networks:
+      - viralvine
+    restart: unless-stopped
+
+  # Email Job Worker
+  job-worker-emails:
+    build:
+      context: ./simple-backend
+      dockerfile: Dockerfile
+    container_name: viralvine-job-emails
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      JOB_QUEUE: emails
+      CONCURRENCY: 10
+      SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
+      DATABASE_URL: postgresql://${DB_USER:-viralvine}:${DB_PASSWORD:-LocalDev123!@#}@postgres:5432/${DB_NAME:-viralvine_dev}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-RedisPass123!@#}@redis:6379/0
+      JAEGER_AGENT_HOST: jaeger-agent
+      JAEGER_AGENT_PORT: 6831
+    command: node simple-backend/workers/email-worker.js
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./simple-backend:/app
+      - /app/node_modules
+    networks:
+      - viralvine
+    restart: unless-stopped
+
+  # Report Job Worker
+  job-worker-reports:
+    build:
+      context: ./simple-backend
+      dockerfile: Dockerfile
+    container_name: viralvine-job-reports
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      JOB_QUEUE: reports
+      CONCURRENCY: 2
+      DATABASE_URL: postgresql://${DB_USER:-viralvine}:${DB_PASSWORD:-LocalDev123!@#}@postgres:5432/${DB_NAME:-viralvine_dev}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-RedisPass123!@#}@redis:6379/0
+      JAEGER_AGENT_HOST: jaeger-agent
+      JAEGER_AGENT_PORT: 6831
+    command: node simple-backend/workers/report-worker.js
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./simple-backend:/app
+      - /app/node_modules
+    networks:
+      - viralvine
+    restart: unless-stopped
+
+  # ========== ADMIN TOOLS ==========
+
+  # Redis Commander (Redis UI)
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: viralvine-redis-commander
+    environment:
+      REDIS_HOSTS: "local:redis:6379:0:${REDIS_PASSWORD:-RedisPass123!@#}"
+    ports:
+      - "8081:8081"
+    depends_on:
+      - redis
+    networks:
+      - viralvine
+    restart: unless-stopped
+
+  # pgAdmin (PostgreSQL UI)
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: viralvine-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@viralvine.local}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-AdminPass123!@#}
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - viralvine
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  elasticsearch_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+  loki_data:
+    driver: local
+  pgadmin_data:
+    driver: local
+
+networks:
+  viralvine:
+    driver: bridge

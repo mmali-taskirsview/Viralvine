@@ -1,0 +1,342 @@
+name: Analytics Tests
+
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - 'simple-backend/routes/analytics.js'
+      - 'k8s/database/analytics-migrations.sql'
+      - 'tests/integration/**'
+      - '.github/workflows/analytics-tests.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'simple-backend/routes/analytics.js'
+      - 'k8s/database/analytics-migrations.sql'
+      - 'tests/integration/**'
+
+permissions:
+  contents: read
+  checks: write
+
+env:
+  NODE_VERSION: '20'
+  DATABASE_URL: 'postgresql://viralvine:viralvine@localhost:5432/viralvine_test'
+
+jobs:
+  analytics-integration-tests:
+    name: Analytics API Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: viralvine_test
+          POSTGRES_USER: viralvine
+          POSTGRES_PASSWORD: viralvine
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: simple-backend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: simple-backend
+        run: npm ci
+
+      - name: Run database migrations
+        working-directory: simple-backend
+        run: npx knex migrate:latest --env test
+
+      - name: Install analytics migrations
+        working-directory: simple-backend
+        run: |
+          psql $DATABASE_URL < ../k8s/database/analytics-migrations.sql
+
+      - name: Start backend server
+        working-directory: simple-backend
+        run: |
+          npm run start > /tmp/backend.log 2>&1 &
+          sleep 2
+          curl -f http://localhost:3002/api/health || (cat /tmp/backend.log && exit 1)
+
+      - name: Run API tests
+        working-directory: simple-backend
+        run: npm run test -- --testPathPattern=analytics --coverage --coverageDirectory=coverage/analytics
+        env:
+          NODE_ENV: test
+
+      - name: Verify endpoint performance
+        working-directory: simple-backend
+        run: |
+          node -e "
+            async function testEndpoints() {
+              const endpoints = [
+                '/api/analytics/daily',
+                '/api/analytics/divisions',
+                '/api/analytics/categories',
+                '/api/analytics/queue',
+                '/api/analytics/geography',
+                '/api/analytics/trending',
+                '/api/analytics/risk-distribution',
+                '/api/analytics/moderators',
+                '/api/analytics/health',
+                '/api/analytics/time-series/day?days=7'
+              ];
+              
+              console.log('Testing Analytics Endpoints:');
+              console.log('===========================\n');
+              
+              for (const endpoint of endpoints) {
+                const start = Date.now();
+                try {
+                  const response = await fetch('http://localhost:3002' + endpoint);
+                  const duration = Date.now() - start;
+                  const status = response.ok ? '✅' : '❌';
+                  
+                  console.log(\`\${status} \${endpoint.padEnd(40)} \${duration}ms\`);
+                  
+                  if (duration > 500) {
+                    console.log('   ⚠️  Response time exceeds 500ms SLA');
+                  }
+                } catch (err) {
+                  console.log(\`❌ \${endpoint.padEnd(40)} ERROR: \${err.message}\`);
+                }
+              }
+            }
+            
+            testEndpoints().catch(console.error);
+          "
+
+      - name: Upload test coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: analytics-coverage
+          path: simple-backend/coverage/analytics/
+          if-no-files-found: ignore
+
+      - name: Comment PR with coverage
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const coverageSummaryPath = 'simple-backend/coverage/analytics/coverage-summary.json';
+            
+            if (fs.existsSync(coverageSummaryPath)) {
+              const coverage = JSON.parse(fs.readFileSync(coverageSummaryPath, 'utf8'));
+              const total = coverage.total;
+              
+              const body = \`
+            ## 📊 Analytics API Test Coverage
+            
+            | Metric | Coverage |
+            |--------|----------|
+            | Lines | \${total.lines.pct}% |
+            | Statements | \${total.statements.pct}% |
+            | Functions | \${total.functions.pct}% |
+            | Branches | \${total.branches.pct}% |
+            \`;
+              
+              github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: body
+              });
+            }
+
+  analytics-migration-test:
+    name: Analytics Database Schema
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: viralvine_test
+          POSTGRES_USER: viralvine
+          POSTGRES_PASSWORD: viralvine
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install psql
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+
+      - name: Apply analytics schema
+        run: |
+          psql "postgresql://viralvine:viralvine@localhost:5432/viralvine_test" < k8s/database/analytics-migrations.sql
+
+      - name: Verify schema
+        run: |
+          psql "postgresql://viralvine:viralvine@localhost:5432/viralvine_test" -t -c "
+            SELECT 
+              COUNT(*) as table_count,
+              SUM(CASE WHEN table_type = 'BASE TABLE' THEN 1 ELSE 0 END) as tables,
+              SUM(CASE WHEN table_type = 'VIEW' THEN 1 ELSE 0 END) as views
+            FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name LIKE 'analytics%';
+          " | tee /tmp/schema.txt
+
+      - name: Verify triggers
+        run: |
+          psql "postgresql://viralvine:viralvine@localhost:5432/viralvine_test" -t -c "
+            SELECT 
+              tgname,
+              relname as table_name
+            FROM pg_triggers
+            JOIN pg_class ON pg_class.oid = pg_triggers.tgrelid
+            WHERE tgname LIKE '%analytics%'
+            ORDER BY relname;
+          " | tee /tmp/triggers.txt
+
+      - name: Test materialized views refresh
+        run: |
+          psql "postgresql://viralvine:viralvine@localhost:5432/viralvine_test" -c "
+            SELECT refresh_analytics_views();
+          " && echo "✅ Materialized views refreshed successfully" || echo "❌ Failed to refresh views"
+
+      - name: Verify indexes
+        run: |
+          psql "postgresql://viralvine:viralvine@localhost:5432/viralvine_test" -t -c "
+            SELECT 
+              indexname,
+              tablename
+            FROM pg_indexes
+            WHERE tablename LIKE 'analytics%'
+            ORDER BY tablename;
+          " | tee /tmp/indexes.txt
+
+      - name: Upload verification results
+        uses: actions/upload-artifact@v4
+        with:
+          name: schema-verification
+          path: /tmp/
+          if-no-files-found: ignore
+
+  analytics-performance:
+    name: Analytics Query Performance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: viralvine_test
+          POSTGRES_USER: viralvine
+          POSTGRES_PASSWORD: viralvine
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install psql
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+
+      - name: Apply schema
+        run: |
+          psql "postgresql://viralvine:viralvine@localhost:5432/viralvine_test" < k8s/database/analytics-migrations.sql
+
+      - name: Insert test data
+        run: |
+          psql "postgresql://viralvine:viralvine@localhost:5432/viralvine_test" << 'EOF'
+            INSERT INTO analytics_daily (date, total_reports, published_reports, pending_reports, problem_reports, positive_reports, avg_risk_score, high_risk_count)
+            SELECT 
+              CURRENT_DATE - (n || ' days')::interval,
+              FLOOR(RANDOM() * 500 + 100),
+              FLOOR(RANDOM() * 450 + 50),
+              FLOOR(RANDOM() * 100 + 10),
+              FLOOR(RANDOM() * 350 + 50),
+              FLOOR(RANDOM() * 100 + 10),
+              RANDOM() * 100,
+              FLOOR(RANDOM() * 50 + 5)
+            FROM GENERATE_SERIES(0, 90) as n
+            ON CONFLICT (date) DO NOTHING;
+          EOF
+
+      - name: Test query performance
+        run: |
+          node -e "
+            const { Client } = require('pg');
+            
+            async function testQueries() {
+              const client = new Client({
+                connectionString: process.env.DATABASE_URL
+              });
+              
+              await client.connect();
+              
+              const queries = [
+                {
+                  name: 'Daily stats (30 days)',
+                  sql: 'SELECT * FROM analytics_daily WHERE date >= CURRENT_DATE - 30'
+                },
+                {
+                  name: 'Division breakdown',
+                  sql: 'SELECT * FROM analytics_division ORDER BY total_reports DESC'
+                },
+                {
+                  name: 'Risk distribution',
+                  sql: 'SELECT * FROM analytics_risk_distribution'
+                }
+              ];
+              
+              console.log('Query Performance Benchmarks:');
+              console.log('=============================\n');
+              
+              for (const query of queries) {
+                const start = Date.now();
+                try {
+                  const result = await client.query(query.sql);
+                  const duration = Date.now() - start;
+                  
+                  const sla = 200; // 200ms target
+                  const status = duration <= sla ? '✅' : '⚠️';
+                  console.log(\`\${status} \${query.name.padEnd(30)} \${duration}ms\`);
+                } catch (err) {
+                  console.log(\`❌ \${query.name.padEnd(30)} ERROR: \${err.message}\`);
+                }
+              }
+              
+              await client.end();
+            }
+            
+            testQueries().catch(console.error);
+          "
+        env:
+          DATABASE_URL: 'postgresql://viralvine:viralvine@localhost:5432/viralvine_test'

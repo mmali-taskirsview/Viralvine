@@ -1,0 +1,16 @@
+target
+.git
+.gitignore
+.env
+.env.local
+README.md
+*.md
+.vscode
+.idea
+.DS_Store
+*.swp
+*.swo
+*~
+coverage
+tests
+test_data

@@ -1,0 +1,344 @@
+name: Performance & Load Testing
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 0'  # Weekly Sunday 3 AM UTC
+  pull_request:
+    paths:
+      - 'secure-stack/simple-backend/**'
+      - 'secure-stack/api-rust/**'
+      - '.github/workflows/performance-test.yml'
+
+env:
+  STAGING_URL: ${{ secrets.STAGING_URL || 'https://staging.viralvine.local' }}
+
+jobs:
+  performance-test:
+    runs-on: ubuntu-latest
+    name: Load Testing & Performance Analysis
+    
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: viralvine_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+      
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 6379:6379
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install k6 (load testing tool)
+        run: |
+          sudo apt-key adv --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3232A
+          echo "deb https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install -y k6
+
+      - name: Start test server
+        working-directory: secure-stack/simple-backend
+        env:
+          NODE_ENV: test
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_USER: postgres
+          DB_PASSWORD: postgres
+          DB_NAME: viralvine_test
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: test-secret-key
+        run: |
+          npm ci
+          npm start > server.log 2>&1 &
+          echo $! > .pidfile
+          sleep 5
+          curl -f http://localhost:3001/health || (cat server.log && exit 1)
+
+      - name: Run k6 load tests
+        run: |
+          k6 run --out json=performance-results.json <<'EOF'
+          import http from 'k6/http';
+          import { check, sleep, group } from 'k6';
+          
+          export const options = {
+            stages: [
+              { duration: '2m', target: 10 },  // Ramp-up to 10 users
+              { duration: '5m', target: 50 },  // Ramp-up to 50 users
+              { duration: '5m', target: 50 },  // Stay at 50 users
+              { duration: '2m', target: 0 },   // Ramp-down to 0
+            ],
+            thresholds: {
+              http_req_duration: ['p(95)<200', 'p(99)<500'],
+              http_req_failed: ['rate<0.1'],
+              http_connections: ['value<100'],
+            },
+          };
+          
+          export default function () {
+            group('Health Check', function () {
+              let res = http.get('http://localhost:3001/health');
+              check(res, {
+                'health status is 200': (r) => r.status === 200,
+              });
+            });
+            
+            sleep(1);
+            
+            group('API Endpoints', function () {
+              // Test campaign listing
+              let res = http.get('http://localhost:3001/api/campaigns', {
+                headers: {
+                  'Authorization': 'Bearer test-token',
+                },
+              });
+              
+              check(res, {
+                'campaigns status is 200 or 401': (r) => r.status === 200 || r.status === 401,
+                'response time < 500ms': (r) => r.timings.duration < 500,
+              });
+            });
+            
+            sleep(2);
+          }
+          EOF
+
+      - name: Parse performance results
+        if: always()
+        run: |
+          echo "## Performance Test Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          # Extract key metrics from results
+          if [ -f performance-results.json ]; then
+            echo "✅ Load test completed" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "⚠️ Performance results not captured" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Generate benchmark comparison
+        run: |
+          cat > benchmark-report.md << 'EOF'
+          # Performance Benchmark Report
+          
+          ## Test Configuration
+          - **Duration**: 14 minutes total
+          - **RampUp**: 2m to 50 concurrent users
+          - **Sustained**: 5 minutes at 50 concurrent users
+          - **RampDown**: 2 minutes to 0 users
+          
+          ## Key Metrics
+          - **p95 Latency**: < 200ms (threshold)
+          - **p99 Latency**: < 500ms (threshold)
+          - **Error Rate**: < 10% (threshold)
+          - **Max Connections**: < 100 (threshold)
+          
+          ## Test Endpoints
+          - GET /health
+          - GET /api/campaigns
+          
+          ## Recommendations
+          1. Monitor memory usage during sustained load
+          2. Consider connection pooling optimization
+          3. Implement caching for frequently accessed endpoints
+          4. Review database query performance under load
+          EOF
+          
+          cat benchmark-report.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: performance-results
+          path: |
+            performance-results.json
+            benchmark-report.md
+
+      - name: Comment on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v6
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '✅ Performance testing completed. Check the workflow logs for detailed results.'
+            });
+
+      - name: Stop test server
+        if: always()
+        run: |
+          if [ -f .pidfile ]; then
+            kill $(cat .pidfile) || true
+          fi
+
+  lighthouse-audit:
+    runs-on: ubuntu-latest
+    name: Lighthouse Audit (Frontend)
+    
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install dependencies
+        working-directory: secure-stack/web-next
+        run: npm ci
+
+      - name: Build Next.js app
+        working-directory: secure-stack/web-next
+        run: npm run build
+
+      - name: Start development server
+        working-directory: secure-stack/web-next
+        run: |
+          npm start > server.log 2>&1 &
+          echo $! > .pidfile
+          sleep 10
+
+      - name: Run Lighthouse CI
+        uses: treosh/lighthouse-ci-action@v10
+        with:
+          runs: 3
+          uploadArtifacts: true
+          temporaryPublicStorage: false
+          configPath: './secure-stack/web-next/lighthouserc.json'
+        env:
+          LHCI_GITHUB_APP_TOKEN: ${{ secrets.LHCI_GITHUB_APP_TOKEN }}
+
+      - name: Stop server
+        if: always()
+        run: |
+          if [ -f secure-stack/web-next/.pidfile ]; then
+            kill $(cat secure-stack/web-next/.pidfile) || true
+          fi
+
+  database-performance:
+    runs-on: ubuntu-latest
+    name: Database Query Performance Analysis
+    
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: viralvine_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize test database
+        run: |
+          # Load schema
+          psql -h localhost -U postgres -d viralvine_test < secure-stack/api-rust/migrations/001_init.sql
+          psql -h localhost -U postgres -d viralvine_test < secure-stack/api-rust/migrations/002_facebook_ingestion.sql
+        env:
+          PGPASSWORD: postgres
+
+      - name: Generate test data
+        run: |
+          psql -h localhost -U postgres -d viralvine_test << 'SQL'
+          -- Generate 1000 test campaigns
+          INSERT INTO campaigns (name, status, created_by)
+          SELECT 'Campaign ' || i, 'active', 1
+          FROM generate_series(1, 1000) AS i;
+          
+          -- Generate 10000 test events
+          INSERT INTO ad_events (campaign_id, event_type, revenue_value)
+          SELECT 
+            (random() * 999 + 1)::int,
+            CASE WHEN random() < 0.33 THEN 'impression'
+                 WHEN random() < 0.66 THEN 'click'
+                 ELSE 'conversion' END,
+            random() * 100
+          FROM generate_series(1, 10000);
+          
+          ANALYZE;
+          SQL
+        env:
+          PGPASSWORD: postgres
+
+      - name: Analyze query performance
+        run: |
+          psql -h localhost -U postgres -d viralvine_test << 'SQL'
+          -- Slow query log
+          SET log_min_duration_statement = 100;
+          
+          -- Test critical queries
+          EXPLAIN ANALYZE 
+          SELECT c.name, COUNT(e.id) as events
+          FROM campaigns c
+          LEFT JOIN ad_events e ON c.id = e.campaign_id
+          WHERE c.status = 'active'
+          GROUP BY c.id, c.name
+          ORDER BY events DESC
+          LIMIT 50;
+          
+          SQL
+        env:
+          PGPASSWORD: postgres
+        continue-on-error: true
+
+      - name: Generate performance report
+        run: |
+          cat > database-performance.md << 'EOF'
+          # Database Performance Analysis
+          
+          ## Test Data Set
+          - Campaigns: 1,000
+          - Events: 10,000
+          
+          ## Query Performance Targets
+          - Simple SELECT: < 10ms
+          - Aggregation query: < 100ms
+          - Join queries: < 200ms
+          
+          ## Recommendations
+          1. Index campaigns.status for faster filtering
+          2. Create composite index on (campaign_id, event_type)
+          3. Consider materialized views for aggregations
+          4. Monitor INDEX size growth
+          5. Regular VACUUM and ANALYZE runs
+          EOF
+          
+          cat database-performance.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload report
+        uses: actions/upload-artifact@v3
+        with:
+          name: database-performance-report
+          path: database-performance.md

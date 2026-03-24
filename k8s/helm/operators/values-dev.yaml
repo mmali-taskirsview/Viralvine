@@ -1,0 +1,51 @@
+# Development environment overrides
+# $ helm install -f values.yaml -f values-dev.yaml
+
+global:
+  environment: dev
+
+operator:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+federation:
+  enabled: false
+  controller:
+    replicas: 1
+
+kyverno:
+  policies:
+    - name: scan-images-with-trivy
+      mode: audit  # Audit mode (don't block)
+    - name: verify-image-signatures
+      mode: audit
+
+monitoring:
+  enabled: false
+  serviceMonitor:
+    enabled: false
+  prometheusRule:
+    enabled: false
+
+logging:
+  level: debug
+
+cert-manager:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+
+kyverno:
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
