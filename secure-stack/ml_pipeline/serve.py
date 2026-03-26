@@ -3,7 +3,9 @@ Model Serving API
 FastAPI service for model predictions and inference
 """
 
+import os
 import logging
+import time
 from datetime import datetime
 from typing import Dict, Any, List, Optional
 
@@ -14,15 +16,18 @@ import sqlalchemy as sa
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy import create_engine
 import redis
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from fastapi.responses import Response
 from opentelemetry import trace
 
 from .core import MLPipeline, tracer
 from .churn_model import ChurnModel
 from .anomaly_model import AnomalyDetector
 from .engagement_model import EngagementModel
+from .monitoring import PredictionMonitor
 
 # Configure logging
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger(__name__)
 
 # Initialize FastAPI
@@ -32,14 +37,30 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Database setup
-DATABASE_URL = "postgresql://viralvine:password@postgres:5432/viralvine"
-engine = create_engine(DATABASE_URL)
+# Database / cache setup
+# NOTE: Defaults are docker-compose friendly; in Kubernetes we set these via Secret.
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://viralvine:password@postgres:5432/viralvine",
+)
+REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379")
+
+# Keep probe requests fast: if dependencies are down, health should still respond quickly.
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    connect_args={"connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT", "2"))},
+)
 SessionLocal = sessionmaker(bind=engine)
 
 # ML Pipeline
-pipeline = MLPipeline(DATABASE_URL)
-redis_client = redis.from_url("redis://redis:6379")
+pipeline = MLPipeline(DATABASE_URL, redis_url=REDIS_URL)
+redis_client = redis.from_url(
+    REDIS_URL,
+    socket_connect_timeout=float(os.getenv("REDIS_CONNECT_TIMEOUT", "1")),
+    socket_timeout=float(os.getenv("REDIS_SOCKET_TIMEOUT", "1")),
+)
+prediction_monitor = PredictionMonitor(REDIS_URL)
 
 # Models
 churn_model = ChurnModel(pipeline)
@@ -86,6 +107,24 @@ class HealthResponse(BaseModel):
     models: Dict[str, Dict[str, Any]]
     database: str
     cache: str
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics_endpoint():
+    """Prometheus scrape endpoint"""
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
+# Lightweight probe endpoints for Kubernetes. These should not depend on
+# external systems, otherwise transient infra issues can cause unnecessary restarts.
+@app.get("/live")
+async def live_check():
+    return {"status": "alive", "timestamp": datetime.utcnow().isoformat()}
+
+
+@app.get("/ready")
+async def readiness_check():
+    return {"status": "ready", "timestamp": datetime.utcnow().isoformat()}
 
 
 # Health check endpoint
@@ -151,12 +190,17 @@ async def predict_churn(
     with tracer.start_as_current_span("predict_churn_api"):
         if not authorization:
             raise HTTPException(status_code=401, detail="Unauthorized")
-        
+
+        session = None
+        started_at = time.perf_counter()
         try:
             session = SessionLocal()
+            _t0 = time.perf_counter()
             predictions = churn_model.predict_churn_risk(session, request.user_ids)
+            _latency_ms = (time.perf_counter() - _t0) * 1000
             
             results = []
+            _per_user_latency = _latency_ms / max(len(predictions), 1)
             for _, row in predictions.iterrows():
                 if request.include_top_k and len(results) >= request.include_top_k:
                     break
@@ -172,20 +216,34 @@ async def predict_churn(
                     recommendation = "Monitor for changes in engagement patterns"
                 
                 results.append(ChurnPredictionResponse(
-                    user_id=row["user_id"],
+                    user_id=str(row["user_id"]),
                     churn_risk=float(risk),
                     churn_category=str(category),
                     recommendation=recommendation
                 ))
+                prediction_monitor.record_prediction(
+                    "churn_prediction",
+                    prediction=float(risk),
+                    confidence=float(risk),
+                    latency_ms=_per_user_latency,
+                    user_id=str(row["user_id"])
+                )
             
             logger.info(f"Returned {len(results)} churn predictions")
             return results
         
         except Exception as e:
             logger.error(f"Churn prediction failed: {e}")
+            prediction_monitor.record_prediction(
+                "churn_prediction",
+                prediction="error",
+                latency_ms=(time.perf_counter() - started_at) * 1000,
+                error=str(e)
+            )
             raise HTTPException(status_code=500, detail=str(e))
         finally:
-            session.close()
+            if session is not None:
+                session.close()
 
 
 # Anomaly detection endpoints
@@ -207,12 +265,17 @@ async def predict_anomalies(
     with tracer.start_as_current_span("predict_anomalies_api"):
         if not authorization:
             raise HTTPException(status_code=401, detail="Unauthorized")
-        
+
+        session = None
+        started_at = time.perf_counter()
         try:
             session = SessionLocal()
+            _t0 = time.perf_counter()
             predictions = anomaly_detector.detect_anomalies(session, score_threshold=0.4)
+            _latency_ms = (time.perf_counter() - _t0) * 1000
             
             results = []
+            _per_user_latency = _latency_ms / max(len(predictions), 1)
             for _, row in predictions.iterrows():
                 if request.include_top_k and len(results) >= request.include_top_k:
                     break
@@ -228,21 +291,35 @@ async def predict_anomalies(
                     recommendation = "Continue monitoring"
                 
                 results.append(AnomalyPredictionResponse(
-                    user_id=row["user_id"],
+                    user_id=str(row["user_id"]),
                     anomaly_score=float(score),
                     is_anomalous=bool(row["is_anomalous"]),
                     risk_level=str(risk),
                     recommendation=recommendation
                 ))
+                prediction_monitor.record_prediction(
+                    "anomaly_detection",
+                    prediction=float(score),
+                    confidence=float(score),
+                    latency_ms=_per_user_latency,
+                    user_id=str(row["user_id"])
+                )
             
             logger.info(f"Returned {len(results)} anomaly predictions")
             return results
         
         except Exception as e:
             logger.error(f"Anomaly detection failed: {e}")
+            prediction_monitor.record_prediction(
+                "anomaly_detection",
+                prediction="error",
+                latency_ms=(time.perf_counter() - started_at) * 1000,
+                error=str(e)
+            )
             raise HTTPException(status_code=500, detail=str(e))
         finally:
-            session.close()
+            if session is not None:
+                session.close()
 
 
 # Engagement prediction endpoints
@@ -264,17 +341,22 @@ async def predict_engagement(
     with tracer.start_as_current_span("predict_engagement_api"):
         if not authorization:
             raise HTTPException(status_code=401, detail="Unauthorized")
-        
+
+        session = None
+        started_at = time.perf_counter()
         try:
             session = SessionLocal()
             return_k = request.include_top_k or 100
+            _t0 = time.perf_counter()
             predictions = engagement_model.predict_engagement(
                 session,
                 request.user_ids,
                 return_top_k=return_k
             )
+            _latency_ms = (time.perf_counter() - _t0) * 1000
             
             results = []
+            _per_user_latency = _latency_ms / max(len(predictions), 1)
             for _, row in predictions.iterrows():
                 engagement = row["predicted_engagement"]
                 level = row["engagement_level"]
@@ -287,20 +369,34 @@ async def predict_engagement(
                     recommendation = "Send re-engagement content"
                 
                 results.append(EngagementPredictionResponse(
-                    user_id=row["user_id"],
+                    user_id=str(row["user_id"]),
                     predicted_engagement=float(engagement),
                     engagement_level=str(level),
                     recommendation=recommendation
                 ))
+                prediction_monitor.record_prediction(
+                    "engagement_prediction",
+                    prediction=float(engagement),
+                    confidence=float(engagement),
+                    latency_ms=_per_user_latency,
+                    user_id=str(row["user_id"])
+                )
             
             logger.info(f"Returned {len(results)} engagement predictions")
             return results
         
         except Exception as e:
             logger.error(f"Engagement prediction failed: {e}")
+            prediction_monitor.record_prediction(
+                "engagement_prediction",
+                prediction="error",
+                latency_ms=(time.perf_counter() - started_at) * 1000,
+                error=str(e)
+            )
             raise HTTPException(status_code=500, detail=str(e))
         finally:
-            session.close()
+            if session is not None:
+                session.close()
 
 
 # Multi-model endpoint
@@ -322,7 +418,8 @@ async def predict_all(
     with tracer.start_as_current_span("predict_all_api"):
         if not authorization:
             raise HTTPException(status_code=401, detail="Unauthorized")
-        
+
+        session = None
         try:
             session = SessionLocal()
             
@@ -339,7 +436,7 @@ async def predict_all(
                 engagement_row = engagement_preds[engagement_preds["user_id"] == user_id]
                 
                 prediction = {
-                    "user_id": user_id,
+                    "user_id": str(user_id),
                     "churn": {
                         "risk": float(churn_row["churn_risk"].values[0]) if len(churn_row) > 0 else None,
                         "category": str(churn_row["churn_risk_category"].values[0]) if len(churn_row) > 0 else None
@@ -362,7 +459,8 @@ async def predict_all(
             logger.error(f"Combined prediction failed: {e}")
             raise HTTPException(status_code=500, detail=str(e))
         finally:
-            session.close()
+            if session is not None:
+                session.close()
 
 
 # Training endpoints
@@ -376,13 +474,16 @@ async def train_churn(
         raise HTTPException(status_code=401, detail="Unauthorized")
     
     def train_job():
+        session = None
         try:
             session = SessionLocal()
             version, metrics = churn_model.train(session)
             logger.info(f"Churn model training complete: v{version}")
-            session.close()
         except Exception as e:
             logger.error(f"Churn training failed: {e}")
+        finally:
+            if session is not None:
+                session.close()
     
     background_tasks.add_task(train_job)
     return {"status": "training_started", "model": "churn_prediction"}
@@ -398,13 +499,16 @@ async def train_anomaly(
         raise HTTPException(status_code=401, detail="Unauthorized")
     
     def train_job():
+        session = None
         try:
             session = SessionLocal()
             version, metrics = anomaly_detector.train(session)
             logger.info(f"Anomaly model training complete: v{version}")
-            session.close()
         except Exception as e:
             logger.error(f"Anomaly training failed: {e}")
+        finally:
+            if session is not None:
+                session.close()
     
     background_tasks.add_task(train_job)
     return {"status": "training_started", "model": "anomaly_detection"}
@@ -420,13 +524,16 @@ async def train_engagement(
         raise HTTPException(status_code=401, detail="Unauthorized")
     
     def train_job():
+        session = None
         try:
             session = SessionLocal()
             version, metrics = engagement_model.train(session)
             logger.info(f"Engagement model training complete: v{version}")
-            session.close()
         except Exception as e:
             logger.error(f"Engagement training failed: {e}")
+        finally:
+            if session is not None:
+                session.close()
     
     background_tasks.add_task(train_job)
     return {"status": "training_started", "model": "engagement_prediction"}

@@ -1,15 +1,15 @@
 version: '3.9'
 services:
   postgres:
-    image: postgres:16
+    image: postgres:15-alpine
     container_name: viralvine-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      POSTGRES_DB: ${POSTGRES_DB:-viralvine}
+      POSTGRES_USER: ${POSTGRES_USER:-viralvine}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-LocalDev123!@#}
+      POSTGRES_DB: ${POSTGRES_DB:-viralvine_dev}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
 
@@ -17,8 +17,9 @@ services:
     image: redis:7-alpine
     container_name: viralvine-redis
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-RedisPass123!@#}"]
     ports:
-      - "127.0.0.1:6379:6379"
+      - "6379:6379"
 
   # Monitoring Stack
   prometheus:
@@ -99,7 +100,7 @@ services:
     ports:
       - "127.0.0.1:9187:9187"
     environment:
-      DATA_SOURCE_NAME: "postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-viralvine}?sslmode=disable"
+      DATA_SOURCE_NAME: "postgresql://${POSTGRES_USER:-viralvine}:${POSTGRES_PASSWORD:-LocalDev123!@#}@postgres:5432/${POSTGRES_DB:-viralvine_dev}?sslmode=disable"
     depends_on:
       - postgres
     networks:
@@ -112,7 +113,7 @@ services:
     ports:
       - "127.0.0.1:9121:9121"
     environment:
-      REDIS_ADDR: "redis:6379"
+      REDIS_ADDR: "redis://:${REDIS_PASSWORD:-RedisPass123!@#}@redis:6379"
     depends_on:
       - redis
     networks:

@@ -66,6 +66,40 @@ function Is-ToolUsable {
     }
 }
 
+function Assert-DockerEngineReady {
+    $dockerPath = Get-ToolExecutablePath -Name "docker"
+    if (-not $dockerPath) {
+        throw "docker executable was not found in PATH. kind requires Docker Desktop/Engine."
+    }
+
+    # Route through cmd.exe so docker stderr does not become a terminating
+    # PowerShell native-command error when $ErrorActionPreference is Stop.
+    $dockerInfo = & cmd.exe /d /c ('"{0}" info 2>&1' -f $dockerPath)
+    $dockerExit = $LASTEXITCODE
+    if ($dockerExit -eq 0) {
+        return
+    }
+
+    $dockerOutput = ($dockerInfo | Out-String).Trim()
+    if ($dockerOutput) {
+        Write-Host "Docker engine check failed:" -ForegroundColor Red
+        Write-Host $dockerOutput -ForegroundColor Red
+    }
+
+    if ($dockerOutput -match "dockerDesktopLinuxEngine|Internal Server Error|500") {
+        Write-Host "Docker Desktop backend is unhealthy (desktop-linux endpoint error)." -ForegroundColor Yellow
+        Write-Host "Try: restart Docker Desktop and switch to Linux containers." -ForegroundColor Yellow
+        Write-Host "Optional command: & 'C:\Program Files\Docker\Docker\DockerCli.exe' -SwitchLinuxEngine" -ForegroundColor Yellow
+        Write-Host "Then wait for: docker info" -ForegroundColor Yellow
+    }
+    elseif ($dockerOutput -match "cannot find the file specified|cannot connect to the docker API|pipe") {
+        Write-Host "Docker daemon is not running yet." -ForegroundColor Yellow
+        Write-Host "Start Docker Desktop and wait for Engine to become ready." -ForegroundColor Yellow
+    }
+
+    throw "Docker engine is not ready for kind."
+}
+
 function Write-InstallHint {
     Param(
         [string]$Tool,
@@ -241,6 +275,8 @@ if ($Engine -eq "kind") {
         Write-Host "[dry-run] $cmd" -ForegroundColor Yellow
         return
     }
+
+    Assert-DockerEngineReady
 
     & $kindPath create cluster --name $ClusterName
     if ($LASTEXITCODE -ne 0) {

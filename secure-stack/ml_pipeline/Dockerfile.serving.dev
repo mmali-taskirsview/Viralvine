@@ -1,0 +1,15 @@
+# Fast incremental dev build: starts from the existing serving image so the
+# heavy pip-install layer is already baked in. Only installs the delta packages
+# and re-copies the source tree.
+FROM viralvine/ml-serving:1.0.0
+
+WORKDIR /app
+
+# Install only the packages that changed / were added vs the original image
+RUN pip install --no-cache-dir \
+    "opentelemetry-exporter-jaeger==1.21.0" \
+    "opentelemetry-exporter-prometheus==0.42b0" \
+    "prometheus-client>=0.19.0"
+
+# Re-copy source (invalidated every time source files change)
+COPY . /app/ml_pipeline

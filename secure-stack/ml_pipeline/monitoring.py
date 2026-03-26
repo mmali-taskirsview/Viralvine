@@ -119,7 +119,7 @@ class PredictionMonitor:
     def record_prediction(
         self,
         model_id: str,
-        prediction: np.ndarray,
+        prediction: Any,
         confidence: Optional[float] = None,
         latency_ms: Optional[float] = None,
         user_id: Optional[str] = None,

@@ -71,6 +71,49 @@ function Assert-DockerAvailable {
     }
 }
 
+function Invoke-NativeCommand {
+    Param(
+        [Parameter(Mandatory = $true)]
+        [string]$CommandName,
+        [string[]]$Arguments = @(),
+        [string]$FailureMessage
+    )
+
+    $hadPreference = $null -ne (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue)
+    if ($hadPreference) {
+        $previousPreference = $PSNativeCommandUseErrorActionPreference
+        $PSNativeCommandUseErrorActionPreference = $false
+    }
+
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+
+    try {
+        & $CommandName @Arguments
+        $exitCode = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+        if ($exitCode -ne 0) {
+            $renderedCommand = if ($Arguments.Count -gt 0) {
+                "$CommandName $($Arguments -join ' ')"
+            }
+            else {
+                $CommandName
+            }
+
+            if ($FailureMessage) {
+                throw "$FailureMessage (exit code $exitCode): $renderedCommand"
+            }
+
+            throw "Command failed with exit code ${exitCode}: $renderedCommand"
+        }
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+        if ($hadPreference) {
+            $PSNativeCommandUseErrorActionPreference = $previousPreference
+        }
+    }
+}
+
 function Test-CommandAvailable {
     Param(
         [Parameter(Mandatory = $true)]

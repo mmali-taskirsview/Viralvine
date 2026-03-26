@@ -55,7 +55,7 @@ class AnomalyDetector:
                     COUNT(DISTINCT event_type) as event_types_used,
                     COUNT(DISTINCT content_id) as unique_content_interactions
                 FROM analytics_events
-                WHERE created_at >= %(cutoff_time)s
+                WHERE created_at >= :cutoff_time
                 GROUP BY user_id, DATE_TRUNC('hour', created_at)
             ),
             user_summary AS (
@@ -81,10 +81,10 @@ class AnomalyDetector:
                     COUNT(CASE WHEN ae3.flagged_for_review THEN 1 END) as content_flagged_24h
                 FROM analytics_events ae1
                 LEFT JOIN analytics_events ae2 ON ae1.user_id = ae2.user_id 
-                    AND ae2.created_at >= %(cutoff_time)s
+                    AND ae2.created_at >= :cutoff_time
                 LEFT JOIN analytics_events ae3 ON ae1.user_id = ae3.user_id 
-                    AND ae3.created_at >= %(cutoff_time)s
-                WHERE ae1.created_at >= %(cutoff_time)s
+                    AND ae3.created_at >= :cutoff_time
+                WHERE ae1.created_at >= :cutoff_time
                 GROUP BY ae1.user_id
             ),
             content_patterns AS (
@@ -92,11 +92,11 @@ class AnomalyDetector:
                     user_id,
                     COUNT(CASE WHEN event_type = 'post_created' THEN 1 END) as posts_created_24h,
                     COUNT(CASE WHEN event_type = 'comment_created' THEN 1 END) as comments_created_24h,
-                    COUNT(DISTINCT DATE_TRUNC('hours', created_at)) as hours_with_activity,
+                    COUNT(DISTINCT DATE_TRUNC('hour', created_at)) as hours_with_activity,
                     COUNT(CASE WHEN metadata->>'is_explicit' = 'true' THEN 1 END) as explicit_content_24h,
                     COUNT(CASE WHEN metadata->>'contains_links' = 'true' THEN 1 END) as posts_with_links_24h
                 FROM analytics_events
-                WHERE created_at >= %(cutoff_time)s
+                WHERE created_at >= :cutoff_time
                 GROUP BY user_id
             ),
             ip_patterns AS (
@@ -106,7 +106,7 @@ class AnomalyDetector:
                     COUNT(DISTINCT country_code) as countries_24h,
                     COUNT(DISTINCT device_type) as device_types_24h
                 FROM analytics_events
-                WHERE created_at >= %(cutoff_time)s
+                WHERE created_at >= :cutoff_time
                     AND ip_address IS NOT NULL
                 GROUP BY user_id
             )
@@ -140,7 +140,7 @@ class AnomalyDetector:
             
             df = pd.read_sql(
                 sa.text(query),
-                session.bind,
+                session.get_bind(),
                 params={"cutoff_time": cutoff_time}
             )
             
@@ -174,13 +174,13 @@ class AnomalyDetector:
                     ELSE 0
                 END as is_anomaly
             FROM moderation_reports
-            WHERE created_at >= %(cutoff_time)s
+            WHERE created_at >= :cutoff_time
                 AND (status = 'confirmed' OR (status = 'pending' AND created_at >= NOW() - INTERVAL '3 days'))
             """
             
             df = pd.read_sql(
                 sa.text(query),
-                session.bind,
+                session.get_bind(),
                 params={"cutoff_time": cutoff_time}
             )
             
@@ -282,7 +282,7 @@ class AnomalyDetector:
             # If we have labels, compute supervised metrics
             if "is_anomaly" in df.columns:
                 from sklearn.metrics import precision_score, recall_score, f1_score
-                y_true = df["is_anomaly"].values
+                y_true = df["is_anomaly"].to_numpy()
                 y_pred = (predictions == -1).astype(int)
                 
                 if len(np.unique(y_true)) > 1:  # Only if we have both classes
@@ -292,7 +292,7 @@ class AnomalyDetector:
             
             # Calculate data hash
             data_hash = hashlib.sha256(
-                pd.util.hash_pandas_object(df, index=True).values.tobytes()
+                np.array(pd.util.hash_pandas_object(df, index=True), dtype=np.uint64).tobytes()
             ).hexdigest()[:12]
             
             # Save model

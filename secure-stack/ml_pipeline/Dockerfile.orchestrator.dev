@@ -1,0 +1,7 @@
+# Fast incremental dev build: starts from the existing orchestrator image so
+# heavy Python dependencies are already present. Only source files are recopied.
+FROM viralvine/ml-orchestrator:1.0.0
+
+WORKDIR /app
+
+COPY . /app/ml_pipeline

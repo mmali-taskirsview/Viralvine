@@ -9,13 +9,13 @@ import hashlib
 import pickle
 import logging
 from datetime import datetime, timedelta
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Union
 from pathlib import Path
 import warnings
 
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import StandardScaler, LabelEncoder
+from sklearn.preprocessing import StandardScaler, RobustScaler, LabelEncoder
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import (
     roc_auc_score, precision_score, recall_score, f1_score,
@@ -42,18 +42,22 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Configure telemetry
-jaeger_exporter = JaegerExporter(
-    agent_host_name="jaeger",
-    agent_port=6831,
+_tracer_provider = TracerProvider(
+    resource=Resource.create({SERVICE_NAME: "ml-pipeline"})
 )
-trace.set_tracer_provider(
-    TracerProvider(
-        resource=Resource.create({SERVICE_NAME: "ml-pipeline"})
+trace.set_tracer_provider(_tracer_provider)
+_jaeger_host = os.getenv("JAEGER_AGENT_HOST", "")
+if _jaeger_host:
+    _jaeger_exporter = JaegerExporter(
+        agent_host_name=_jaeger_host,
+        agent_port=int(os.getenv("JAEGER_AGENT_PORT", "6831")),
     )
-)
-trace.get_tracer_provider().add_span_processor(
-    BatchSpanProcessor(jaeger_exporter)
-)
+    _tracer_provider.add_span_processor(
+        BatchSpanProcessor(_jaeger_exporter)
+    )
+    logger.info(f"Jaeger tracing enabled: {_jaeger_host}")
+else:
+    logger.info("Jaeger tracing disabled (set JAEGER_AGENT_HOST to enable)")
 tracer = trace.get_tracer(__name__)
 
 
@@ -117,7 +121,7 @@ class MLPipeline:
                 
                 # Calculate data hash for reproducibility
                 data_hash = hashlib.sha256(
-                    pd.util.hash_pandas_object(df, index=True).values
+                    np.array(pd.util.hash_pandas_object(df, index=True), dtype=np.uint64).tobytes()
                 ).hexdigest()[:12]
                 
                 span.set_attribute("rows_loaded", len(df))
@@ -158,7 +162,7 @@ class MLPipeline:
             logger.info(f"Removed {len(df) - len(df_clean)} rows with missing values")
             
             X = df_clean[feature_cols].values.astype(np.float32)
-            y = df_clean[target_col].values
+            y = df_clean[target_col].to_numpy()
             
             # Scale features
             if fit_scaler:
@@ -169,11 +173,13 @@ class MLPipeline:
                     raise ValueError("Scaler required when fit_scaler=False")
                 X = scaler.transform(X)
             
+            _mean = getattr(scaler, 'mean_', None)
+            _std = getattr(scaler, 'scale_', None)
             preprocessing_info = {
                 "n_features": len(feature_cols),
                 "n_samples": len(X),
-                "scaler_mean": scaler.mean_.tolist() if hasattr(scaler, 'mean_') else None,
-                "scaler_std": scaler.scale_.tolist() if hasattr(scaler, 'scale_') else None,
+                "scaler_mean": _mean.tolist() if _mean is not None else None,
+                "scaler_std": _std.tolist() if _std is not None else None,
             }
             
             return X, y, preprocessing_info
@@ -246,10 +252,23 @@ class MLPipeline:
             metrics = {}
             
             if model_type == "classification":
-                metrics["train_auc"] = float(roc_auc_score(y_train, model.predict_proba(X_train)[:, 1]))
-                metrics["test_auc"] = float(roc_auc_score(y_test, model.predict_proba(X_test)[:, 1]))
-                metrics["train_f1"] = float(f1_score(y_train, train_pred))
-                metrics["test_f1"] = float(f1_score(y_test, test_pred))
+                train_classes = np.unique(y_train)
+                test_classes = np.unique(y_test)
+                train_prob = model.predict_proba(X_train)[:, 1]
+                test_prob = model.predict_proba(X_test)[:, 1]
+
+                if len(train_classes) > 1:
+                    metrics["train_auc"] = float(roc_auc_score(y_train, train_prob))
+                else:
+                    logger.warning("Skipping train AUC: only one class present in y_train")
+
+                if len(test_classes) > 1:
+                    metrics["test_auc"] = float(roc_auc_score(y_test, test_prob))
+                else:
+                    logger.warning("Skipping test AUC: only one class present in y_test")
+
+                metrics["train_f1"] = float(f1_score(y_train, train_pred, zero_division=0))
+                metrics["test_f1"] = float(f1_score(y_test, test_pred, zero_division=0))
                 metrics["precision"] = float(precision_score(y_test, test_pred, zero_division=0))
                 metrics["recall"] = float(recall_score(y_test, test_pred, zero_division=0))
             else:  # regression
@@ -316,7 +335,7 @@ class MLPipeline:
         metrics: Dict[str, float],
         hyperparams: Dict[str, Any],
         data_hash: str,
-        scaler: StandardScaler,
+        scaler: Union[StandardScaler, RobustScaler],
         model_type: str
     ) -> ModelMetadata:
         """
@@ -361,7 +380,7 @@ class MLPipeline:
                 features=features,
                 target=target,
                 metrics=metrics,
-                training_rows=metrics.get("n_train", 0),
+                training_rows=int(metrics.get("n_train", 0)),
                 feature_importance=feature_importance,
                 hyperparameters=hyperparams,
                 data_hash=data_hash,
@@ -398,13 +417,28 @@ class MLPipeline:
         
         Args:
             model_id: Model identifier
-            version: Model version
+            version: Model version ("latest" resolves to newest saved version)
             
         Returns:
             Tuple of (model, scaler, metadata)
         """
         with tracer.start_as_current_span("load_model"):
-            model_dir = self.model_registry / model_id / version
+            model_base = self.model_registry / model_id
+
+            # Resolve "latest" to the newest version directory
+            if version == "latest":
+                candidates = sorted(
+                    [d for d in model_base.iterdir() if d.is_dir()],
+                    key=lambda d: d.name
+                )
+                if not candidates:
+                    raise FileNotFoundError(
+                        f"No saved versions found for model '{model_id}' in {model_base}"
+                    )
+                version = candidates[-1].name
+                logger.info(f"Resolved 'latest' for {model_id} → {version}")
+
+            model_dir = model_base / version
             
             # Load model
             model_path = model_dir / "model.pkl"
@@ -447,7 +481,7 @@ class MLPipeline:
                 
                 # Load and log model
                 model_dir = self.model_registry / model_id / version
-                mlflow.sklearn.log_model(
+                mlflow.sklearn.log_model(  # type: ignore[attr-defined]
                     joblib.load(model_dir / "model.pkl"),
                     artifact_path="model"
                 )

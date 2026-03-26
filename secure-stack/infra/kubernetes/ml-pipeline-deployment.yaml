@@ -16,8 +16,11 @@ data:
   CHURN_THRESHOLD_DAYS: "30"
   ANOMALY_CONTAMINATION: "0.05"
   MODEL_EVALUATION_THRESHOLD: "0.05"
-  JAEGER_AGENT_HOST: "jaeger"
+  JAEGER_AGENT_HOST: ""
   JAEGER_AGENT_PORT: "6831"
+  DB_CONNECT_TIMEOUT: "10"
+  REDIS_CONNECT_TIMEOUT: "3"
+  REDIS_SOCKET_TIMEOUT: "3"
 
 ---
 # ML Pipeline Secret
@@ -28,9 +31,9 @@ metadata:
   namespace: ml-pipeline
 type: Opaque
 stringData:
-  DATABASE_URL: "postgresql://viralvine:password@postgres:5432/viralvine"
-  REDIS_URL: "redis://redis:6379"
-  JAEGER_AGENT_HOST: "jaeger"
+  DATABASE_URL: "postgresql://viralvine:LocalDev123%21%40%23@host.docker.internal:5432/viralvine_dev"
+  REDIS_URL: "redis://:RedisPass123%21%40%23@host.docker.internal:6379"
+  JAEGER_AGENT_HOST: ""
   JAEGER_AGENT_PORT: "6831"
 
 ---
@@ -41,7 +44,7 @@ metadata:
   name: ml-serving-api
   namespace: ml-pipeline
 spec:
-  replicas: 3
+  replicas: 1
   selector:
     matchLabels:
       app: ml-serving-api
@@ -52,6 +55,10 @@ spec:
         version: v1
     spec:
       serviceAccountName: ml-pipeline
+      hostAliases:
+      - ip: "172.18.0.1"
+        hostnames:
+        - "host.docker.internal"
       containers:
       - name: api
         image: viralvine/ml-serving:1.0.0
@@ -95,7 +102,7 @@ spec:
             memory: 4Gi
         livenessProbe:
           httpGet:
-            path: /health
+            path: /live
             port: 5001
           initialDelaySeconds: 30
           periodSeconds: 10
@@ -103,7 +110,7 @@ spec:
           failureThreshold: 3
         readinessProbe:
           httpGet:
-            path: /health
+            path: /ready
             port: 5001
           initialDelaySeconds: 10
           periodSeconds: 5
@@ -135,6 +142,10 @@ spec:
         version: v1
     spec:
       serviceAccountName: ml-pipeline
+      hostAliases:
+      - ip: "172.18.0.1"
+        hostnames:
+        - "host.docker.internal"
       containers:
       - name: orchestrator
         image: viralvine/ml-orchestrator:1.0.0
@@ -155,13 +166,28 @@ spec:
             configMapKeyRef:
               name: ml-pipeline-config
               key: LOG_LEVEL
+        - name: DB_CONNECT_TIMEOUT
+          valueFrom:
+            configMapKeyRef:
+              name: ml-pipeline-config
+              key: DB_CONNECT_TIMEOUT
+        - name: REDIS_CONNECT_TIMEOUT
+          valueFrom:
+            configMapKeyRef:
+              name: ml-pipeline-config
+              key: REDIS_CONNECT_TIMEOUT
+        - name: REDIS_SOCKET_TIMEOUT
+          valueFrom:
+            configMapKeyRef:
+              name: ml-pipeline-config
+              key: REDIS_SOCKET_TIMEOUT
         resources:
           requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
             cpu: 2
             memory: 4Gi
-          limits:
-            cpu: 4
-            memory: 8Gi
         volumeMounts:
         - name: models
           mountPath: /models
@@ -180,8 +206,8 @@ metadata:
   namespace: ml-pipeline
 spec:
   accessModes:
-    - ReadWriteMany
-  storageClassName: fast-ssd
+    - ReadWriteOnce
+  storageClassName: standard
   resources:
     requests:
       storage: 100Gi
@@ -405,13 +431,53 @@ spec:
   egress:
   - to:
     - namespaceSelector: {}
+    - ipBlock:
+        cidr: 172.16.0.0/12   # Docker bridge networks (host.docker.internal)
     ports:
     - protocol: TCP
       port: 5432  # PostgreSQL
     - protocol: TCP
       port: 6379  # Redis
     - protocol: TCP
-      port: 6831  # Jaeger
+      port: 5000  # MLflow tracking server
+    - protocol: TCP
+      port: 6831  # Jaeger (no-op when JAEGER_AGENT_HOST is unset)
+    - protocol: UDP
+      port: 53   # DNS resolution
+    - protocol: TCP
+      port: 53   # DNS over TCP fallback
+
+---
+# NetworkPolicy for ML Orchestrator
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ml-orchestrator-network
+  namespace: ml-pipeline
+spec:
+  podSelector:
+    matchLabels:
+      app: ml-orchestrator
+  policyTypes:
+  - Egress
+  egress:
+  - to:
+    - namespaceSelector: {}
+    - ipBlock:
+        cidr: 172.16.0.0/12   # Docker bridge networks (host.docker.internal)
+    ports:
+    - protocol: TCP
+      port: 5432  # PostgreSQL
+    - protocol: TCP
+      port: 6379  # Redis
+    - protocol: TCP
+      port: 5000  # MLflow tracking server
+    - protocol: TCP
+      port: 6831  # Jaeger (no-op when JAEGER_AGENT_HOST is unset)
+    - protocol: UDP
+      port: 53   # DNS resolution
+    - protocol: TCP
+      port: 53   # DNS over TCP fallback
 
 ---
 # ServiceMonitor for Prometheus
@@ -492,8 +558,15 @@ spec:
         - 0.0.0.0
         - --port
         - "5000"
+        - --backend-store-uri
+        - sqlite:////mlflow/mlflow.db
+        - --default-artifact-root
+        - /mlflow/artifacts
         ports:
         - containerPort: 5000
+        volumeMounts:
+        - name: mlflow-data
+          mountPath: /mlflow
         resources:
           requests:
             cpu: 500m
@@ -501,6 +574,25 @@ spec:
           limits:
             cpu: 2
             memory: 4Gi
+      volumes:
+      - name: mlflow-data
+        persistentVolumeClaim:
+          claimName: mlflow-data-pvc
+
+---
+# MLflow Data PersistentVolumeClaim
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mlflow-data-pvc
+  namespace: ml-pipeline
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 10Gi
 
 ---
 # MLflow Service

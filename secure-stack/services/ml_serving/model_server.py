@@ -17,6 +17,9 @@ import numpy as np
 import pandas as pd
 from contextlib import asynccontextmanager
 
+from monitoring.drift_detector import drift_monitor
+from evaluation.ab_testing import experiment_manager
+
 # Telemetry
 from opentelemetry import trace, metrics
 from opentelemetry.sdk.trace import TracerProvider
@@ -47,6 +50,8 @@ class RecommendationRequest(BaseModel):
     user_id: str
     n_recommendations: int = Field(10, ge=1, le=50)
     exclude_items: Optional[List[str]] = None
+    experiment_name: Optional[str] = Field(None, description='Name of the A/B test to run')
+    metrics_context: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Additional context for metrics logging")
     model_type: Optional[str] = Field('ensemble', description='collaborative, neural, or ensemble')
 
 
@@ -259,7 +264,13 @@ async def get_recommendations(
     start_time = datetime.utcnow()
     
     with tracer.start_as_current_span("get_recommendations") as span:
-        span.set_attribute("user_id", request.user_id)
+        # A/B Testing Overrides
+        if request.experiment_name:
+            assigned_model = experiment_manager.assign_variant(request.user_id, request.experiment_name)
+            request.model_type = assigned_model
+            span.set_attribute("ab_test.experiment", request.experiment_name)
+            span.set_attribute("ab_test.variant", assigned_model)
+
         span.set_attribute("model_type", request.model_type)
         
         try:
@@ -308,7 +319,17 @@ async def get_recommendations(
                 )[:request.n_recommendations]
             
             latency_ms = (datetime.utcnow() - start_time).total_seconds() * 1000
-            
+
+            # Log predictions to monitor for Data and Concept drift
+            if recommendations:
+                top_score = float(recommendations[0][1])
+                drift_monitor.log_prediction(
+                    model_name=request.model_type, 
+                    model_version="1.0.0", 
+                    request_features=request.metrics_context,
+                    prediction=top_score
+                )
+
             return RecommendationResponse(
                 user_id=request.user_id,
                 recommendations=[
@@ -433,6 +454,31 @@ async def health_check() -> HealthResponse:
         models=model_registry.get_health(),
         uptime_seconds=uptime
     )
+
+# ============================================================================
+# Endpoint: Evaluation & Monitoring
+# ============================================================================
+
+@app.get("/api/v1/monitoring/drift")
+async def get_drift_status():
+    """
+    Check if the current live inference data is statistically drifting 
+    from the baseline expectations.
+    """
+    return drift_monitor.check_prediction_drift()
+
+@app.post("/api/v1/evaluation/interaction")
+async def log_user_interaction(
+    user_id: str = Header(...),
+    experiment_name: str = Header(...),
+    variant: str = Header(...),
+    event_type: str = Header(...)
+):
+    """
+    Log user engagement with a specific ML recommendation variant to calculate CTR/MRR.
+    """
+    experiment_manager.log_interaction(user_id, experiment_name, variant, event_type)
+    return {"status": "logged"}
 
 
 # ============================================================================

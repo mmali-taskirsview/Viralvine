@@ -62,33 +62,33 @@ class EngagementModel:
                     AVG(EXTRACT(EPOCH FROM ae.created_at)) as avg_session_time
                 FROM users u
                 LEFT JOIN analytics_events ae ON u.id = ae.user_id 
-                    AND ae.created_at >= %(cutoff_date)s
+                    AND ae.created_at >= :cutoff_date
                 WHERE u.status = 'active'
                 GROUP BY u.id
             ),
             content_interaction AS (
                 SELECT
-                    user_id,
+                    ae.user_id,
                     COUNT(DISTINCT content_id) as unique_content_interacted,
                     AVG(virality_score) as avg_content_virality,
                     MAX(virality_score) as max_content_virality,
                     COUNT(CASE WHEN virality_score > 0.5 THEN 1 END) as high_virality_interactions
                 FROM analytics_events ae
                 LEFT JOIN content_performance cp ON ae.content_id = cp.id
-                WHERE ae.created_at >= %(cutoff_date)s
+                WHERE ae.created_at >= :cutoff_date
                     AND ae.event_type IN ('content_liked', 'content_shared', 'comment_created')
-                GROUP BY user_id
+                GROUP BY ae.user_id
             ),
             temporal_patterns AS (
                 SELECT
-                    user_id,
-                    EXTRACT(HOUR FROM created_at) as peak_activity_hour,
+                    ae.user_id,
+                    EXTRACT(HOUR FROM ae.created_at) as peak_activity_hour,
                     COUNT(*) as events_at_peak,
-                    STDDEV_POP(EXTRACT(HOUR FROM created_at)) as hour_variance,
-                    COUNT(DISTINCT DATE_TRUNC('day', created_at)) as unique_days_active
-                FROM analytics_events
-                WHERE created_at >= %(cutoff_date)s
-                GROUP BY user_id, EXTRACT(HOUR FROM created_at)
+                    STDDEV_POP(EXTRACT(HOUR FROM ae.created_at)) as hour_variance,
+                    COUNT(DISTINCT DATE_TRUNC('day', ae.created_at)) as unique_days_active
+                FROM analytics_events ae
+                WHERE ae.created_at >= :cutoff_date
+                GROUP BY ae.user_id, EXTRACT(HOUR FROM ae.created_at)
             )
             SELECT
                 uh.user_id,
@@ -114,7 +114,7 @@ class EngagementModel:
             
             df = pd.read_sql(
                 sa.text(query),
-                session.bind,
+                session.get_bind(),
                 params={"cutoff_date": cutoff_date}
             )
             
@@ -151,14 +151,14 @@ class EngagementModel:
                 COUNT(CASE WHEN event_type = 'post_created' THEN 1 END) as future_posts,
                 CAST(COUNT(*) AS FLOAT) / 7 as avg_daily_engagement
             FROM analytics_events
-            WHERE created_at >= %(feature_cutoff)s
-                AND created_at < %(target_start)s
+            WHERE created_at >= :feature_cutoff
+                AND created_at < :target_start
             GROUP BY user_id
             """
             
             df = pd.read_sql(
                 sa.text(query),
-                session.bind,
+                session.get_bind(),
                 params={
                     "feature_cutoff": feature_cutoff,
                     "target_start": target_start
@@ -234,8 +234,7 @@ class EngagementModel:
             df, feature_cols = self.build_training_data(session)
             
             if len(df) == 0:
-                logger.warning("No training data available")
-                return None, {}
+                raise RuntimeError("No training data available for engagement model")
             
             # Get version
             version = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
@@ -269,7 +268,7 @@ class EngagementModel:
             
             # Calculate data hash
             data_hash = hashlib.sha256(
-                pd.util.hash_pandas_object(df, index=True).values.tobytes()
+                np.array(pd.util.hash_pandas_object(df, index=True), dtype=np.uint64).tobytes()
             ).hexdigest()[:12]
             
             # Save model
@@ -334,12 +333,17 @@ class EngagementModel:
             # Create results
             results = features_df[["user_id"]].copy()
             results["predicted_engagement"] = engagement_pred
-            results["engagement_level"] = pd.cut(
-                engagement_pred,
-                bins=[0, np.percentile(engagement_pred, 33), 
-                      np.percentile(engagement_pred, 66), np.inf],
-                labels=["low", "medium", "high"]
-            )
+            p33, p66 = np.percentile(engagement_pred, [33, 66])
+            if p33 == p66:
+                # Degenerate distribution — all values are the same; default all to "medium"
+                results["engagement_level"] = "medium"
+            else:
+                results["engagement_level"] = pd.cut(
+                    engagement_pred,
+                    bins=[0, p33, p66, np.inf],
+                    labels=["low", "medium", "high"],
+                    duplicates="drop"
+                )
             results = results.sort_values("predicted_engagement", ascending=False)
             
             if return_top_k:

@@ -24,6 +24,7 @@ from .anomaly_model import AnomalyDetector
 from .engagement_model import EngagementModel
 
 logger = logging.getLogger(__name__)
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 
 
 class ModelStage(str, Enum):
@@ -78,9 +79,17 @@ class TrainingOrchestrator:
         db_url: str,
         redis_url: str = "redis://redis:6379"
     ):
-        self.engine = create_engine(db_url)
+        self.engine = create_engine(
+            db_url,
+            pool_pre_ping=True,
+            connect_args={"connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT", "2"))},
+        )
         self.SessionLocal = sessionmaker(bind=self.engine)
-        self.redis_client = redis.from_url(redis_url)
+        self.redis_client = redis.from_url(
+            redis_url,
+            socket_connect_timeout=float(os.getenv("REDIS_CONNECT_TIMEOUT", "1")),
+            socket_timeout=float(os.getenv("REDIS_SOCKET_TIMEOUT", "1")),
+        )
         self.pipeline = MLPipeline(db_url, redis_url)
         
         # Initialize models
@@ -93,6 +102,16 @@ class TrainingOrchestrator:
         # Initialize scheduler
         self.scheduler = BackgroundScheduler()
         self._initialize_jobs()
+
+    @staticmethod
+    def _load_cached_json(payload: Any) -> Dict[str, Any]:
+        if payload is None:
+            return {}
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8")
+        if isinstance(payload, str):
+            return json.loads(payload)
+        return {}
     
     def _initialize_jobs(self):
         """Initialize scheduled training jobs"""
@@ -156,6 +175,7 @@ class TrainingOrchestrator:
         with tracer.start_as_current_span("train_model") as span:
             job_id = f"{model_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
             job = TrainingJob(job_id, model_id, "", status="running")
+            session = None
             
             try:
                 span.set_attribute("model_id", model_id)
@@ -192,8 +212,6 @@ class TrainingOrchestrator:
                 logger.info(f"Training completed: {job_id}")
                 span.set_attribute("status", "completed")
                 span.set_attribute("version", version)
-                
-                session.close()
             
             except Exception as e:
                 logger.error(f"Training failed: {e}")
@@ -202,6 +220,9 @@ class TrainingOrchestrator:
                 job.completed_at = datetime.utcnow().isoformat()
                 self._cache_job(job)
                 span.record_exception(e)
+            finally:
+                if session is not None:
+                    session.close()
             
             return job
     
@@ -257,7 +278,7 @@ class TrainingOrchestrator:
                     # Get baseline
                     baseline_key = f"model:{model_id}:baseline:metrics"
                     baseline_data = self.redis_client.get(baseline_key)
-                    baseline_metrics = json.loads(baseline_data) if baseline_data else {}
+                    baseline_metrics = self._load_cached_json(baseline_data)
                     
                     # Compare
                     comparison = {}
@@ -366,7 +387,7 @@ class TrainingOrchestrator:
         for key in self.redis_client.scan_iter(match=pattern, count=limit):
             job_data = self.redis_client.get(key)
             if job_data:
-                history.append(json.loads(job_data))
+                history.append(self._load_cached_json(job_data))
         
         # Sort by started_at descending
         history.sort(
@@ -394,7 +415,7 @@ class TrainingOrchestrator:
         for key in self.redis_client.scan_iter(match=pattern):
             metadata = self.redis_client.get(key)
             if metadata:
-                versions.append(json.loads(metadata))
+                versions.append(self._load_cached_json(metadata))
         
         # Sort by created_at descending
         versions.sort(
@@ -407,11 +428,14 @@ class TrainingOrchestrator:
     def _cache_job(self, job: TrainingJob):
         """Cache job info in Redis"""
         job_key = f"job:{job.model_id}:{job.job_id}"
-        self.redis_client.setex(
-            job_key,
-            86400 * 7,  # 7 days retention
-            json.dumps(job.to_dict())
-        )
+        try:
+            self.redis_client.setex(
+                job_key,
+                86400 * 7,  # 7 days retention
+                json.dumps(job.to_dict())
+            )
+        except Exception as error:
+            logger.warning("Failed to cache job %s: %s", job.job_id, error)
     
     @staticmethod
     def _get_eval_recommendation(comparison: Dict[str, Any]) -> str:
@@ -434,15 +458,27 @@ class TrainingOrchestrator:
 
 def main():
     """Initialize and run orchestrator"""
+    database_url = os.getenv(
+        "DATABASE_URL",
+        "postgresql://viralvine:password@postgres:5432/viralvine",
+    )
+    redis_url = os.getenv("REDIS_URL", "redis://redis:6379")
+    run_initial_training = os.getenv("RUN_INITIAL_TRAINING", "true").lower() in {"1", "true", "yes", "on"}
+
     orchestrator = TrainingOrchestrator(
-        db_url="postgresql://user:password@postgres:5432/viralvine"
+        db_url=database_url,
+        redis_url=redis_url,
     )
     
     orchestrator.start()
     
     # Train models immediately on startup
-    logger.info("Running initial training")
-    jobs = orchestrator.train_all_models()
+    if run_initial_training:
+        logger.info("Running initial training")
+        try:
+            orchestrator.train_all_models()
+        except Exception as error:
+            logger.exception("Initial training failed, continuing scheduler startup: %s", error)
     
     # Keep running
     try:

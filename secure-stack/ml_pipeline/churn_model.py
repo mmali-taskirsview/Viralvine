@@ -62,17 +62,17 @@ class ChurnModel:
                     COUNT(CASE WHEN ae.event_type = 'content_liked' THEN 1 END) as likes_given,
                     COUNT(CASE WHEN ae.event_type = 'content_shared' THEN 1 END) as shares_made,
                     COUNT(DISTINCT DATE(ae.created_at)) as active_days,
-                    CAST(COUNT(CASE WHEN ae.created_at >= NOW() - INTERVAL '7 days' THEN 1 END) AS FLOAT) /
-                        NULLIF(COUNT(CASE WHEN ae.created_at >= NOW() - INTERVAL '30 days' THEN 1 END), 0) 
-                        as recent_activity_ratio,
+                    COALESCE(
+                        CAST(COUNT(CASE WHEN ae.created_at >= NOW() - INTERVAL '7 days' THEN 1 END) AS FLOAT) /
+                        NULLIF(COUNT(CASE WHEN ae.created_at >= NOW() - INTERVAL '30 days' THEN 1 END), 0),
+                        0.0) as recent_activity_ratio,
                     COUNT(CASE WHEN ae.created_at >= NOW() - INTERVAL '30 days' THEN 1 END) as events_30d,
                     COUNT(CASE WHEN ae.created_at >= NOW() - INTERVAL '60 days' THEN 1 END) as events_60d,
                     COUNT(CASE WHEN ae.created_at >= NOW() - INTERVAL '90 days' THEN 1 END) as events_90d
                 FROM users u
                 LEFT JOIN analytics_events ae ON u.id = ae.user_id 
-                    AND ae.created_at >= %(cutoff_date)s
-                WHERE u.created_at >= %(min_creation_date)s
-                    AND u.status = 'active'
+                    AND ae.created_at >= :cutoff_date
+                WHERE u.created_at <= :min_creation_date
                 GROUP BY u.id, u.created_at
             ),
             engagement_metrics AS (
@@ -114,7 +114,7 @@ class ChurnModel:
                 FROM analytics_events ea
                 LEFT JOIN content_performance cp ON ea.content_id = cp.id
                 WHERE ea.event_type = 'post_created'
-                    AND ea.created_at >= %(cutoff_date)s
+                    AND ea.created_at >= :cutoff_date
                 GROUP BY ea.user_id
             ),
             connection_growth AS (
@@ -156,7 +156,7 @@ class ChurnModel:
             
             df = pd.read_sql(
                 sa.text(query),
-                session.bind,
+                session.get_bind(),
                 params={
                     "cutoff_date": cutoff_date,
                     "min_creation_date": min_creation_date
@@ -196,14 +196,14 @@ class ChurnModel:
                     MAX(ae.created_at) as last_activity_date
                 FROM users u
                 LEFT JOIN analytics_events ae ON u.id = ae.user_id
-                WHERE u.created_at >= %(min_creation_date)s
+                WHERE u.created_at <= :min_creation_date
                 GROUP BY u.id
             )
             SELECT
                 ra.user_id,
                 CASE 
                     WHEN ra.last_activity_date IS NULL THEN 1
-                    WHEN ra.last_activity_date < %(label_cutoff)s THEN 1
+                    WHEN ra.last_activity_date < :label_cutoff THEN 1
                     ELSE 0
                 END as churned
             FROM recent_activity ra
@@ -211,7 +211,7 @@ class ChurnModel:
             
             df = pd.read_sql(
                 sa.text(query),
-                session.bind,
+                session.get_bind(),
                 params={
                     "min_creation_date": datetime.utcnow() - timedelta(days=min_creation_days),
                     "label_cutoff": label_cutoff
@@ -325,7 +325,7 @@ class ChurnModel:
             
             # Calculate data hash
             data_hash = hashlib.sha256(
-                pd.util.hash_pandas_object(df, index=True).values.tobytes()
+                np.array(pd.util.hash_pandas_object(df, index=True), dtype=np.uint64).tobytes()
             ).hexdigest()[:12]
             
             # Save model
