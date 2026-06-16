@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "viralvine-mobile",
   "version": "0.1.0",
   "private": true,
@@ -14,7 +14,7 @@
     "eas:dev:ios": "eas build -p ios --profile development"
   },
   "dependencies": {
-    "expo": "~51.0.22",
+    "expo": "~56.0.12",
     "expo-dev-client": "~4.0.20",
     "expo-status-bar": "~1.12.1",
     "react": "18.2.0",
